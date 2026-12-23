@@ -35,8 +35,11 @@ $fg = [B]::GetForegroundWindow(); Start-Widget; Start-Sleep -Milliseconds 400
 Check 'starts without taking focus' ([B]::GetForegroundWindow() -eq $fg)
 $ex = [int64][B]::GetWindowLongPtr($h, -20)
 Check 'hidden from Alt+Tab and taskbar' (($ex -band 0x80) -and -not ($ex -band 0x40000))
-$below = @(); $n = $h; while (($n = [B]::GetWindow($n, 2)) -ne 0) { if ([B]::IsWindowVisible($n)) { $below += [B]::Class($n) } }
-Check 'sits directly above the desktop' (-not ($below | Where-Object { $_ -notin 'Progman','WorkerW' })) "($($below -join ','))"
+# WacOS covers Explorer's desktop with its own, SequoiaMesa. A desktop above the widget hides it completely.
+$desktops = 'Progman','WorkerW','SequoiaMesa'
+function Near($dir) { $n = $h; while (($n = [B]::GetWindow($n, $dir)) -ne 0) { if ([B]::IsWindowVisible($n)) { [B]::Class($n) } } }
+function On-Desktop { @(Near 2)[0] -in $desktops -and -not (@(Near 3) | Where-Object { $_ -in $desktops }) }
+Check 'sits directly above the desktop, with none over it' (On-Desktop) "(below: $(@(Near 2)[0]))"
 $a = Rect; Check 'medium by default' (($a.R-$a.L) -gt 1.9*($a.B-$a.T))
 Msg 0x201 1; Msg 0x202; $b = Rect; Check 'click expands' (($b.B-$b.T) -gt ($a.B-$a.T))
 Check 'click does not take focus or raise' ([B]::GetForegroundWindow() -eq $fg)
@@ -67,10 +70,13 @@ if ($ShowDesktop) {
   $open = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and -not [B]::IsIconic($_.MainWindowHandle) -and [B]::IsWindowVisible($_.MainWindowHandle) }); "      open windows before: $(($open.ProcessName | Select-Object -Unique) -join ', ')"
   foreach ($n in 1, 2) {
     $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; $c = [B]::WindowFromPoint($q); Check "visible during Show Desktop ($n)" ($c -eq $h) "(top: $([B]::Class($c)))"
-    $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; $d2 = [B]::GetWindow($h, 2); while ($d2 -ne 0 -and -not [B]::IsWindowVisible($d2)) { $d2 = [B]::GetWindow($d2, 2) }
-    Check "back directly above the desktop ($n)" ([B]::Class($d2) -in 'Progman','WorkerW') "($([B]::Class($d2)))"
+    $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; Check "back directly above the desktop ($n)" (On-Desktop) "(below: $(@(Near 2)[0]))"
   }
 }
+# Always on top through a real settings file, and a saved place on a screen that is gone.
 Msg 0x10; Check 'exits cleanly' ($p.WaitForExit(3000)); Start-Widget; Start-Sleep -Milliseconds 300; $e = Rect
 Check 'position survives a restart' ($e.L -eq $d.L -and $e.T -eq $d.T); Msg 0x10; [void]$p.WaitForExit(3000)
+'{"topmost":true,"click_through":true,"position":[9000,-4000]}' | Out-File "$data\settings.json" -Encoding ascii; Start-Widget; Start-Sleep -Milliseconds 400; $e = Rect; $ex = [int64][B]::GetWindowLongPtr($h, -20)
+$vs = [Windows.Forms.SystemInformation]::VirtualScreen; Check 'a place off every screen is pulled into view' ($e.L -ge $vs.Left -and $e.R -le $vs.Right -and $e.T -ge $vs.Top -and $e.B -le $vs.Bottom) "(x=$($e.L) y=$($e.T))"
+Check 'always on top and click-through apply' (($ex -band 0x28) -eq 0x28); Msg 0x10; [void]$p.WaitForExit(3000)
 Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue; "$script:bad failed"; exit $script:bad

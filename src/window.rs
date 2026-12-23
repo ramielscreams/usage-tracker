@@ -1,6 +1,7 @@
 //! The widget window, tray icon, menu and system events.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use windows::Foundation::TypedEventHandler;
 use windows::UI::ViewManagement::{UIColorType, UISettings};
@@ -43,9 +44,13 @@ const WM_THEME: u32 = WM_APP + 5;
 /// NIN_SELECT | NINF_KEY, a macro the bindings leave out.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
+/// Outside the state, so that the message is recognised while the state is in use.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
 const TIMER_TEXT: usize = 1;
 const TIMER_ANIMATE: usize = 2;
 const TIMER_STACK: usize = 3;
+const TIMER_SETTLE: usize = 4;
 const TRANSITION_MS: i64 = 320;
 /// Snap distance and the gap kept to the screen edge, in DIPs.
 const SNAP: f32 = 18.0;
@@ -74,10 +79,11 @@ struct App {
     /// Fill values at the start of a transition, and when it started.
     from: Option<(BTreeMap<String, f32>, i64)>,
     ui_settings: Option<UISettings>,
-    taskbar_created: u32,
     display_off: bool,
     locked: bool,
     online: bool,
+    /// A check of the stacking order is due.
+    restacking: bool,
     tray_icon: HICON,
 }
 
@@ -104,6 +110,7 @@ pub fn run() -> Result<()> {
         if RegisterClassW(&class) == 0 {
             return Err(Error::from_thread());
         }
+        TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         let settings = Settings::load();
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -158,10 +165,10 @@ pub fn run() -> Result<()> {
             fills,
             from: None,
             ui_settings: UISettings::new().ok(),
-            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             display_off: false,
             locked: false,
             online: true,
+            restacking: false,
             tray_icon: HICON::default(),
         };
         app.place();
@@ -191,10 +198,12 @@ pub fn run() -> Result<()> {
         let mut net = HANDLE::default();
         let _ =
             NotifyNetworkConnectivityHintChange(Some(network_changed), Some(hwnd.0), 0, &mut net);
-        // Show Desktop minimises windows, and changes focus only when a program had it.
+        // Show Desktop minimises windows, and changes focus only when a program had it. A shell can
+        // open, close or move its desktop without either, which only the object events report.
         for (first, last) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER), // Show, hide and order.
         ] {
             SetWinEventHook(
                 first,
@@ -206,6 +215,9 @@ pub fn run() -> Result<()> {
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             );
         }
+
+        // The desktop and the taskbar can still be starting at sign-in.
+        settle_later(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -239,13 +251,28 @@ unsafe extern "system" fn network_changed(
 
 unsafe extern "system" fn windows_changed(
     _: HWINEVENTHOOK,
-    _: u32,
-    _: HWND,
-    _: i32,
+    event: u32,
+    source: HWND,
+    object: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
+    if (EVENT_OBJECT_SHOW..=EVENT_OBJECT_REORDER).contains(&event) {
+        // Controls inside programs send these too. Only top-level windows matter: their order is
+        // reported for the desktop's root window, and a closed window has no parent any more.
+        let root = unsafe { GetDesktopWindow() };
+        let top_level = if event == EVENT_OBJECT_REORDER {
+            source == root
+        } else {
+            let parent = unsafe { GetAncestor(source, GA_PARENT) };
+            object == OBJID_WINDOW.0 && (parent == root || parent.is_invalid())
+        };
+        if top_level {
+            with(App::restack_soon);
+        }
+        return;
+    }
     // Explorer moves the desktop up to 200 ms after the last of these events.
     if let Some(hwnd) = with(|a| {
         a.restack();
@@ -255,23 +282,67 @@ unsafe extern "system" fn windows_changed(
     }
 }
 
-/// The window directly above the desktop, other than the widget itself.
-fn above_desktop(widget: HWND) -> Option<HWND> {
-    let mut above = None;
+/// Where the widget belongs: behind the window directly above the desktop, or at the top of the
+/// normal windows. `None` without a desktop, for example while Explorer restarts.
+fn desktop_slot(widget: HWND) -> Option<HWND> {
+    let mut r = RECT::default();
+    let _ = unsafe { GetWindowRect(widget, &mut r) };
+    let screen = monitor_info(unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) }).rcMonitor;
+    let mut above = HWND_TOP;
     let mut next = unsafe { GetTopWindow(None) };
     while let Ok(h) = next {
         if h != widget {
-            if unsafe { IsWindowVisible(h) }.as_bool()
-                && matches!(class_of(h).as_str(), "WorkerW" | "Progman")
-            {
-                return above;
+            if is_desktop(h, &screen) {
+                return Some(above);
             }
-            above = Some(h);
+            above = anchor(h);
         }
         next = unsafe { GetWindow(h, GW_HWNDNEXT) };
     }
-    // No desktop, for example while Explorer restarts.
-    Some(HWND_BOTTOM)
+    None
+}
+
+/// Placed behind an always-on-top window, the widget could become one itself.
+fn anchor(above: HWND) -> HWND {
+    let ex = WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32);
+    if ex.contains(WS_EX_TOPMOST) {
+        HWND_TOP
+    } else {
+        above
+    }
+}
+
+/// Explorer's desktop, or the one a replacement shell draws over it on this screen. WacOS keeps
+/// Explorer running and covers its desktop with a window of its own, so there can be several.
+fn is_desktop(h: HWND, screen: &RECT) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let class = class_of(h);
+        if matches!(class.as_str(), "Progman" | "WorkerW") {
+            return true;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r != *screen {
+            return false;
+        }
+        let style = WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        class == "SequoiaMesa" || (!owned && looks_like_desktop(style, ex))
+    }
+}
+
+/// For shells not known by name. Overlays are layered, topmost or click-through, and full-screen
+/// programs are on the taskbar, so they are not tool windows.
+fn looks_like_desktop(style: WINDOW_STYLE, ex: WINDOW_EX_STYLE) -> bool {
+    let not =
+        WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
+    style.contains(WS_POPUP)
+        && (style & WS_CAPTION).0 == 0
+        && ex.contains(WS_EX_TOOLWINDOW)
+        && (ex & not).0 == 0
 }
 
 fn class_of(h: HWND) -> String {
@@ -535,6 +606,7 @@ impl App {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
             );
         }
+        self.restack_soon(); // The next screen's desktop can be higher in the order.
         if self.theme().glass {
             self.draw(); // The wallpaper stays still while the card moves over it.
         }
@@ -563,7 +635,8 @@ impl App {
     // Stacking ---------------------------------------------------------------------------------
 
     /// Keep the widget directly above the desktop. Show Desktop lifts the desktop over every
-    /// normal window, and the widget follows it there and back.
+    /// normal window, and the widget follows it there and back. Without a desktop it stays where it
+    /// is, as an ordinary window.
     fn restack(&mut self) {
         if self.hidden {
             return;
@@ -571,21 +644,51 @@ impl App {
         const KEEP: SET_WINDOW_POS_FLAGS =
             SET_WINDOW_POS_FLAGS(SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOACTIVATE.0);
         unsafe {
+            if !IsWindowVisible(self.hwnd).as_bool() {
+                // Hidden by another program.
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
             let put = |after| {
                 let _ = SetWindowPos(self.hwnd, Some(after), 0, 0, 0, 0, KEEP);
             };
-            if self.settings.topmost {
-                return put(HWND_TOPMOST);
-            }
             let style = WINDOW_EX_STYLE(GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32);
-            if style.contains(WS_EX_TOPMOST) {
+            let on_top = style.contains(WS_EX_TOPMOST);
+            if self.settings.topmost {
+                // Once is enough: raised again, it would cover other programs' menus.
+                if !on_top {
+                    put(HWND_TOPMOST);
+                }
+                return;
+            }
+            if on_top {
                 put(HWND_NOTOPMOST);
             }
-            let above = above_desktop(self.hwnd);
-            if GetWindow(self.hwnd, GW_HWNDPREV).ok() != above {
-                put(above.unwrap_or(HWND_TOP));
+            if let Some(slot) = desktop_slot(self.hwnd)
+                && GetWindow(self.hwnd, GW_HWNDPREV).map_or(HWND_TOP, anchor) != slot
+            {
+                put(slot);
             }
         }
+    }
+
+    /// Order events come in bursts. One check follows each burst, at most ten a second.
+    fn restack_soon(&mut self) {
+        if !self.restacking {
+            self.restacking = true;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_STACK, 100, None) };
+        }
+    }
+
+    /// After the desktop, the screens or the session changed: check everything once more when it
+    /// has calmed down.
+    fn settle(&mut self) {
+        if self.drag.is_none() {
+            self.wallpaper = None;
+            self.place();
+        }
+        self.update_tray(NIM_MODIFY);
+        self.draw();
+        self.restack();
     }
 
     fn apply_styles(&mut self) {
@@ -645,7 +748,14 @@ impl App {
         d.hIcon = self.tray_icon;
         fill(&mut d.szTip, &text);
         unsafe {
-            let _ = Shell_NotifyIconW(op, &d);
+            // The icon can be missing when the taskbar was not ready for it at sign-in.
+            if !Shell_NotifyIconW(op, &d).as_bool()
+                && op == NIM_MODIFY
+                && Shell_NotifyIconW(NIM_ADD, &d).as_bool()
+            {
+                d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+            }
             // Screen readers announce the window title.
             let _ = SetWindowTextW(
                 self.hwnd,
@@ -753,12 +863,16 @@ fn fill(dst: &mut [u16], s: &str) {
 }
 
 fn work_area(m: HMONITOR) -> RECT {
+    monitor_info(m).rcWork
+}
+
+fn monitor_info(m: HMONITOR) -> MONITORINFO {
     let mut i = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     let _ = unsafe { GetMonitorInfoW(m, &mut i) };
-    i.rcWork
+    i
 }
 
 fn clamp(x: i32, y: i32, w: i32, h: i32, work: &RECT, gap: i32) -> (i32, i32) {
@@ -1034,6 +1148,11 @@ impl App {
 
 // Window procedure -------------------------------------------------------------------------------
 
+/// A timer, because a message that arrives while the state is in use would be lost.
+fn settle_later(hwnd: HWND) {
+    unsafe { SetTimer(Some(hwnd), TIMER_SETTLE, 1500, None) };
+}
+
 fn cursor() -> POINT {
     let mut p = POINT::default();
     let _ = unsafe { GetCursorPos(&mut p) };
@@ -1050,8 +1169,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.retarget(now_ms())
             })),
             WM_TIMER if wp.0 == TIMER_STACK => {
-                let _ = KillTimer(Some(hwnd), TIMER_STACK);
-                with(App::restack);
+                // Stopped only once it was handled, so a check is never lost.
+                with(|a| {
+                    let _ = KillTimer(Some(hwnd), TIMER_STACK);
+                    a.restacking = false;
+                    a.restack();
+                });
+            }
+            WM_TIMER if wp.0 == TIMER_SETTLE => {
+                with(|a| {
+                    let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
+                    a.settle();
+                });
             }
             WM_THEME => drop(with(App::draw)),
             WM_SETTINGCHANGE => drop(with(|a| {
@@ -1061,12 +1190,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.place(); // The work area may have changed.
                 a.draw();
             })),
-            WM_DISPLAYCHANGE => drop(with(|a| {
-                a.wallpaper = None;
-                a.place();
-                a.draw();
-                a.restack();
-            })),
+            WM_DISPLAYCHANGE => {
+                settle_later(hwnd);
+                with(App::settle);
+            }
             WM_DPICHANGED => drop(with(|a| a.dpi_changed(wp.0 as u32 & 0xFFFF))),
             WM_WINDOWPOSCHANGING => {
                 // Clicks and other programs must not lift the widget over normal windows.
@@ -1075,10 +1202,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if bottom
                     && !pos.flags.contains(SWP_NOZORDER)
                     && pos.hwndInsertAfter != HWND_NOTOPMOST
+                    && let Some(slot) = desktop_slot(hwnd)
                 {
-                    pos.hwndInsertAfter = above_desktop(hwnd).unwrap_or(HWND_TOP);
+                    pos.hwndInsertAfter = slot;
                 }
                 return LRESULT(0);
+            }
+            WM_SHOWWINDOW => {
+                if wp.0 == 0 {
+                    // Another program hid the widget: `hidden` is set when the user did.
+                    with(|a| {
+                        if !a.hidden {
+                            a.restack_soon();
+                        }
+                    });
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => {
@@ -1105,6 +1244,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         let _ = GetWindowRect(hwnd, &mut r);
                         a.settings.position = Some((r.left, r.top));
                         a.save();
+                        a.restack(); // Another screen can have a desktop of its own.
                     } else {
                         a.details ^= true;
                         a.place();
@@ -1129,10 +1269,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })),
             WM_POWERBROADCAST => {
                 match wp.0 as u32 {
-                    PBT_APMRESUMEAUTOMATIC => drop(with(|a| {
-                        a.engine.send(Msg::Reconnected);
-                        a.retarget(now_ms());
-                    })),
+                    PBT_APMRESUMEAUTOMATIC => {
+                        settle_later(hwnd);
+                        with(|a| {
+                            a.engine.send(Msg::Reconnected);
+                            a.retarget(now_ms());
+                        });
+                    }
                     PBT_POWERSETTINGCHANGE => {
                         let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
                         if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
@@ -1150,7 +1293,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_WTSSESSION_CHANGE => drop(with(|a| {
                 match wp.0 as u32 {
                     WTS_SESSION_LOCK => a.locked = true,
-                    WTS_SESSION_UNLOCK => a.locked = false,
+                    WTS_SESSION_UNLOCK => {
+                        a.locked = false;
+                        settle_later(hwnd);
+                    }
                     _ => return,
                 }
                 a.update_pause();
@@ -1179,11 +1325,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 PostQuitMessage(0);
             }
-            _ if with(|a| msg == a.taskbar_created).unwrap_or(false) => drop(with(|a| {
-                // Explorer restarted: the tray is empty and the desktop window is new.
-                a.add_tray();
-                a.restack();
-            })),
+            _ if msg == TASKBAR_CREATED.load(Relaxed) => {
+                // Explorer or another shell started: the tray is empty and the desktop is new.
+                settle_later(hwnd);
+                with(|a| {
+                    a.add_tray();
+                    a.restack();
+                });
+            }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
@@ -1193,6 +1342,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_desktops_look_like_desktops() {
+        let ex = |v: u32| WINDOW_EX_STYLE(v);
+        let popup = WINDOW_STYLE(0x9600_0000);
+        // Styles read from real windows: WacOS's desktop, its Mission Control and a window shadow.
+        assert!(looks_like_desktop(popup, ex(0x80)));
+        assert!(!looks_like_desktop(popup, ex(0x0020_00A8)));
+        assert!(!looks_like_desktop(popup, ex(0x0808_00A0)));
+        // A borderless game, and a maximised program.
+        assert!(!looks_like_desktop(popup, ex(0)));
+        assert!(!looks_like_desktop(WINDOW_STYLE(0x15CF_0000), ex(0x100)));
+    }
 
     #[test]
     fn off_screen_positions_are_pulled_into_view() {

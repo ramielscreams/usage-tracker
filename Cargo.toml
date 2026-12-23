@@ -1,6 +1,6 @@
 [package]
 name = "usage-widget"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Desktop widget for Claude and ChatGPT subscription allowances"
 license = "MIT"
