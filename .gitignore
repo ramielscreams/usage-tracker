@@ -15,6 +15,7 @@ rustup-init*
 settings.json
 settings.json.*
 settings.local.json
+claude-statusline-backup.json
 *.jsonl
 .claude.json
 .claude/

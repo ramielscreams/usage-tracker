@@ -37,7 +37,7 @@ For the portable version, turn off *Launch at startup* and *Claude Code status l
 | Right-click, or right-click the tray icon | Menu |
 | Hover over the tray icon | Summary |
 
-The menu has Refresh, Widget size, Appearance, Always on top, Lock position, Click-through, Notifications, Launch at startup, Integration settings, Diagnostics, Hide and Quit. With click-through on, use the tray icon.
+The menu has Refresh, Widget size, Appearance, Always on top, Lock position, Click-through, Notifications, Launch at startup, Integration settings, Diagnostics, Hide widget and Quit. With click-through on, use the tray icon.
 
 What the display means:
 
