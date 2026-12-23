@@ -1,0 +1,56 @@
+# Build output and the project-local toolchain
+target/
+/.toolchain/
+/dist/
+*.pdb
+*.exe
+*.dll
+*.zip
+rustup-init*
+
+# Local backups: contain settings and account usage
+/backups/
+
+# The widget's own data, and usage records of the tools it reads
+settings.json
+settings.json.*
+settings.local.json
+*.jsonl
+.claude.json
+.claude/
+.codex/
+
+# Credentials
+.env
+.env.*
+!.env.example
+.credentials.json
+credentials*.json
+auth.json
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Fonts are proprietary unless listed here. Inter is under the SIL Open Font License.
+*.ttf
+*.otf
+*.ttc
+*.woff
+*.woff2
+!/assets/fonts/InterVariable.ttf
+
+# Temporary files, logs, dumps, editors and Windows
+*.tmp
+*.tmp[0-9]*
+*.bak
+*.log
+*.dmp
+*.rs.bk
+*.orig
+*~
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
