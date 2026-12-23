@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-gnu]
+# rust-mingw ships dlltool without the assembler it needs, so import libraries come from llvm-ar
+# (which behaves as dlltool under that name). GNU ld mislinks those, leaving some imports
+# unresolved, so LLVM's linker is called directly. Both are official Rust components.
+linker = "D:/usage-tracker/.toolchain/rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/x86_64-pc-windows-gnu/bin/rust-lld.exe"
+rustflags = ["-Cdlltool=D:/usage-tracker/.toolchain/bin/llvm-dlltool.exe", "-Clinker-flavor=ld.lld"]
