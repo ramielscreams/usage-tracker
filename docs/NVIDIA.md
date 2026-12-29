@@ -1,69 +1,79 @@
-# NVIDIA through OpenCode
+# NVIDIA
 
-Added in version 1.1.0, checked on 29 December 2026 with OpenCode Desktop 2.6.7.
+Since version 1.2.0 the widget asks NVIDIA's servers directly, with your API key. It needs no other AI application, reads no other program's records and works the same whichever of them is installed. Checked with a personal key on 29 December 2026.
 
-## What is known, and what is not
+## Short answer
 
-NVIDIA publishes no way to read your rate limit, remaining credits or usage, and its documentation gives no fixed number: answers on its developer forum say limits [vary by model](https://forums.developer.nvidia.com/t/request-more-4-000-credits-option-on-build-nvidia-com/344567) and [depend on use and traffic](https://forums.developer.nvidia.com/t/api-rate-limit-increase-is-not-granted-by-requesting-it-here/368420). Nothing official says whether requests are counted per account, key or endpoint. So the widget shows **counts, never a percentage**, and says "Not reported by NVIDIA" where a limit would be. Your own limit is in the account menu on build.nvidia.com.
+**NVIDIA publishes how much you may use, but reports nowhere how much you have used.** The widget therefore shows the limits and an empty ring with "—". A percentage would be an invention.
 
-| Metric | Shown | Source |
+| | Available | Source |
 |---|---|---|
-| Requests, successes, failures | Today, 7 and 30 days, per model | OpenCode's records on this PC |
-| Input, output, reasoning and cached tokens | Same | Same |
-| Active model, sessions working, requests running | Yes | Same |
-| Context used | Percent, where the window size is published | Same, with OpenCode's model catalogue |
-| Requests and tokens in the last minute, today's busiest minute | Observed, not a limit | Same |
-| Rate-limit events | Count, including those a retry got past | Same (status 429) |
-| Time until the next try | Only when NVIDIA sent one | `retryAfterMs`, or OpenCode's planned retry |
-| Cost | As OpenCode recorded it | Same |
-| Rate limit, remaining allowance, credits, reset times | **Not available** | No source exists |
-| Use outside OpenCode with the same key | **Not available** | No source exists |
+| Limits: requests per day and per minute | Yes, "up to", the same for everyone | NVIDIA's console |
+| Key accepted, kind of key, access to hosted models, membership | Yes | NVIDIA account service |
+| Hosted models, and whether they are running | Yes | NVIDIA's model list and Cloud Functions |
+| Wait time, if NVIDIA asks the widget itself to wait | Yes | The answer's `Retry-After` |
+| Requests made, succeeded, failed, rate-limited | **No** | |
+| Tokens of any kind | **No** | |
+| Remaining allowance, reset time, credits | **No** | |
+| Use per model, last used model, last request | **No** | |
+| Use on other devices or in other applications | **No** | |
 
-In the ring, NVIDIA has 24 dots instead of a gauge: the hours of today, lit when requests were made.
+NVIDIA's words for the limits are "Up to 40 rpm" and "10,000 requests per day", and "Rate limits may vary by model and traffic from other users may cause throttling". The widget reads these texts each time and takes the numbers from them. None is built in.
 
-## Accounting
+## Requests
 
-- **By who runs the model.** Qwen on NVIDIA's API counts as NVIDIA. NVIDIA's free models on OpenCode's own service are listed separately and never added in, because they do not use your key. Models on other providers are ignored.
-- **`session_message` is authoritative.** The older `message` table is read too, for versions before 1.18. Rows that were moved keep their id and count once.
-- **Started, then completed.** OpenCode writes a row when a request starts and fills in the tokens at the end. Each read therefore goes back to the oldest unfinished request, and at least 10 minutes.
-- **Forked sessions** repeat their parent's rows under new ids. They are recognised by content and counted once.
-- **Retries** within one request count as one request. Every "too many requests" answer on the way counts as a rate-limit event.
-- **Compactions** are requests and count. Requests you stopped count neither as success nor as failure.
-- **Background calls** such as session titles are missing: OpenCode adds them to the session's total without saying which model did them. On the test PC they were about 1% of the uncached input.
+At start, every 15 minutes, on *Refresh*, and after the network or the PC comes back:
 
-## Reading OpenCode's database
+| Request | Key sent | Used for |
+|---|---|---|
+| `POST api.ngc.nvidia.com/v3/keys/get-caller-info` | Yes | Whether the key is accepted, its kind and services |
+| `GET api.ngc.nvidia.com/v2/users/me/developer-programs` | Yes | Developer Program membership |
+| `GET api.nvcf.nvidia.com/v2/nvcf/functions?visibility=public` | Yes | State of the functions behind the models |
+| `GET build.nvidia.com/api/runtime/content/copy.yaml` | No | The limits the console shows as "Your API Rate Limits" |
+| `GET integrate.api.nvidia.com/v1/models` | No | The hosted models. With a key the list is the same |
 
-Read-only, with the SQLite that is part of Windows, opened for a few milliseconds at a time. Only model names, counts, times and status codes are selected. Messages, titles, error texts and the credential tables are never read, and no key is used.
+None of them runs a model or uses any allowance. The last-but-one is not a documented interface; it is what NVIDIA's own page loads. If it changes, the old limits stay, marked "As of", and no number is made up.
 
-- While OpenCode runs, its write-ahead log is respected, so a read never blocks a write. Without a log nobody has the database open, and it is read without creating any file.
-- Windows reports changes to the open log late. Its length and time are checked every 0.8 seconds for 30 minutes after the last change, then every 10 seconds. If OpenCode is closed, nothing is checked.
-- A locked database is tried again after 2 seconds; the figures stay. An unknown layout shows "Unreadable", not zero.
+A failed read is repeated after 30 seconds, then after ever longer pauses of up to 30 minutes. If NVIDIA asks for a pause, not even *Refresh* overrides it. Figures from before a failure stay and are marked.
 
-## The model list
+## Where usage was looked for
 
-Two sources are combined, once a day and with *Refresh*:
+With a personal key whose account owns its organisation (role `ORG_OWNER`):
 
-1. NVIDIA's public list, `GET https://integrate.api.nvidia.com/v1/models`, fetched with Windows' own `curl.exe`. No key is sent. With a key, the answer was the same.
-2. OpenCode's cached catalogue, `~/.cache/opencode/models.json`, for names, sizes and types.
-
-On 29 December 2026 that made **39 models from 14 developers**:
-
-| | |
+| Place | Result |
 |---|---|
-| In NVIDIA's list | 33 |
-| In both | 17 |
-| Only in NVIDIA's list | 16, mostly embeddings, classifiers and older models |
-| Only in OpenCode's catalogue | 6: image, speech and video models that use other endpoints |
-| Same model, two ids | `nvidia/ai-synthetic-video-detector` and `nvidia/synthetic-video-detector` |
+| **NGC activity log**, `POST /v3/orgs/{org}/audit-logs` | Works, but holds **no model requests**. 2,066 entries from seven hours were all account operations: roles, memberships, keys, services. Two model requests made in that time are missing. The same is true of tokens and model names |
+| Cloud Functions metrics, `/v2/orgs/{org}/nvcf/metrics/functions/…` | 403, access denied. Meant for owners of a function |
+| NGC metering | 404. NVIDIA's client offers it only for registry storage and GPU use |
+| Credits, usage, quota and limits in NGC | 404 under every path tried |
+| List of the account's keys | 403 with an API key |
+| Usage paths known from other providers, on `integrate.api.nvidia.com` | 404 |
+| Limit headers of `integrate.api.nvidia.com` | None on the requests that run no model. The `x-ratelimit` headers of `api.ngc.nvidia.com` are about that service, not about models |
+| Function descriptions, field `rateLimit` | Not present in any of 126 |
+| Code of build.nvidia.com | Shows the limits above and a list of keys. No usage figure was found in the parts that load without signing in |
 
-Types: 16 text, 14 reasoning, 9 vision, 8 embeddings, 6 video, 5 classification, 3 image, 3 audio, 2 safety, 1 coding, 1 translation (a model can have several). For models only in NVIDIA's list the type usually comes from the name.
+Two notes for anyone who tries the activity log. The [reference](https://docs.api.nvidia.com/ngc/reference/createlogquery) names the parameters `startTime` and `endTime`; the service ignores these silently and returns nothing. NVIDIA's own [client](https://pypi.org/project/ngcsdk/) sends `start`, `end` and `sort`. A query for three days took three and a half minutes and 13 MB, so it would not suit a widget even if it held usage.
 
-New models appear by themselves and are marked "New" for a week. A model missing from the list is marked "Withdrawn" and keeps its history. A model that neither list knows counts as soon as it is used. A failed or empty answer changes nothing.
+The pages behind the sign-in of org.ngc.nvidia.com were not inspected.
 
-**Listed does not mean available to you.** NVIDIA's list is the same for everyone. "Answered" means a request succeeded in the last 30 days; "Not available" means NVIDIA answered 404 or 410 to the last one. "No recent use" is just that: the widget sends no test requests.
+## Your key
 
-## Limitations
+The widget uses the key saved in *Integration settings > NVIDIA API key*, which is kept in Windows Credential Manager. Without one it uses your `NVIDIA_API_KEY` variable, if you have it, and notices when you change it.
 
-- Status 429 and 402 were tested with invented records; none occurred on the test PC.
-- Embeddings, images and speech are listed, but OpenCode records only chat requests, so there is no usage to show for them.
-- Figures cover this PC and the last 30 days.
+- It goes to `api.ngc.nvidia.com` and `api.nvcf.nvidia.com` only, encrypted, never on a command line and never along a redirect.
+- It is not in the settings file, Diagnostics or any log. The settings keep a short hash of the account ID, to notice another account.
+- Removing the program deletes the saved key. The variable is yours and stays.
+
+A personal key needs no special permission for this, beyond the *Public API Endpoints* service it needs for the models anyway.
+
+## Models
+
+*NVIDIA models* in the menu lists what NVIDIA hosts: 33 models on 29 December 2026. You can search, filter by developer, family and type, and mark favourites.
+
+- **State.** "Active", "Degraded" and "Inactive" are NVIDIA's words for the function behind the model. The two are matched by name, which worked for 17 of 33 that day; the others say "Listed". If one of several versions is active, the model is.
+- **It is not a promise.** An active model can still be closed to your account. An inactive one explains a 404 "not found for account".
+- **Type** comes from the model's name, except where NVIDIA states it. The context size is shown where NVIDIA publishes it, which it does for few models.
+
+## If NVIDIA starts to report usage
+
+Then `nvidia.rs` fills in a `Limit` as the other two adapters do. Ring, percentage, countdown, colours and notifications follow without further work, because NVIDIA already uses the same components.

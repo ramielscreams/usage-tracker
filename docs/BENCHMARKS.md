@@ -46,25 +46,23 @@ Reads stop while the display is off or the session is locked. Reading less often
 | Shell icon loader and Direct2D 1.1 loaded Direct3D and the Windows UI stack | 14.7 MB private, 59 MB total | 7.9 MB, 39 MB |
 | Same change, start-up | 339–433 ms | 162–216 ms |
 
-## Version 1.1.0
+## Version 1.2.0
 
-29 December 2026, the same PC, version 1.0.1 and 1.1.0 measured within the hour. Real accounts and real OpenCode data unless noted.
+29 December 2026, the same PC, the published 1.1.0 and 1.2.0 started in turn. 1.2.0 asks NVIDIA's servers directly instead of reading another program's database.
 
-| Measure | 1.0.1 | 1.1.0 |
+| Measure | 1.1.0 | 1.2.0 |
 |---|---|---|
-| Executable | 1.67 MB | 1.86 MB |
-| Start to visible, 7 starts in turn, median | 152 ms | 152 ms |
-| First start | 284 ms | 368 ms |
-| CPU, quiet, 3 samples in turn, of one core | 0.18, 0.24, 0.21% | 2.18, 0.20, 0.37% |
-| CPU, agents working, one run each | 0.73% | 0.32% |
-| Private working set, Claude and ChatGPT off | 7.1–7.3 MB | 8.2–9.0 MB |
-| Private working set, all providers | 6.3–8.0 MB | 10.0–10.1 MB |
-| Private bytes, all providers | 13.5–13.7 MB | 18.8–18.9 MB |
+| Executable | 1.86 MB | 1.77 MB |
+| Start to visible, 7 starts, median | 165 ms | 165 ms |
+| CPU 3 to 8 s after the start, of one core | 2.0–2.2% | 0.17–0.21% |
+| CPU, quiet, 12 s; with agents working, 34 s | | 0 ms; 0 ms |
+| Private working set, all providers | 9.4–9.6 MB | 9.6–10.4 MB |
+| Private bytes, all providers | 15.7–17.5 MB | 16.9–18.0 MB |
 | GPU; bytes written while idle | 0; 0 | 0; 0 |
-| Codex log entry to display | 22–752 ms | 294–553 ms |
-| OpenCode request to display | | 371–388 ms |
+| NVIDIA's first answer after the start | 0.6 s | 2.5–2.7 s |
+| Codex log entry to display | | 278–525 ms |
 
-- **The 2.18%** is the first sample after a fresh start: OpenCode's 7.5 MB catalogue is read once, and again only after OpenCode has changed it.
-- **CPU with agents** depends on what they were doing at that moment. The two runs do not show that 1.1.0 is faster.
-- **Memory** grew by one to two megabytes, with SQLite and a third icon loaded. Limiting SQLite's page cache made no difference, so that was left out.
-- With OpenCode's database open and no new requests, the widget used 0 ms of processor time in 10 seconds.
+- **Memory** did not fall with SQLite gone: Windows' network and encryption libraries take about the same.
+- **NVIDIA's answer** is five requests over the internet, each time about 100 KB. Windows keeps the connections for about a minute afterwards, then closes them.
+- **CPU after the start:** 1.1.0 was still reading a 7.5 MB model catalogue then.
+- Sixty reads within eleven seconds added about one handle each. Windows had released all of them a minute later, so nothing builds up at one read in 15 minutes.

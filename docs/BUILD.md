@@ -41,6 +41,6 @@ Quit the widget first. Each script uses its own data folder.
 |---|---|
 | `tools\stacking.ps1` | Where the widget goes when Explorer or another shell starts, stops or moves its desktop. Uses a private Windows desktop, so nothing on screen moves |
 | `tools\behaviour.ps1 [-ShowDesktop]` | Focus, stacking, click, drag, single instance, messages. Moves the mouse for under a second |
-| `tools\nvidia.ps1` | A stand-in for OpenCode writes to its database while the widget reads; then the NVIDIA pages by mouse and keyboard. About a minute |
+| `tools\nvidia.ps1` | A stand-in on this PC answers in NVIDIA's place, also refusing, failing and asking to wait; then the views by mouse and keyboard. Needs the debug build. Under a minute |
 | `tools\bench.ps1` | Size, start-up, CPU, GPU, memory, writes, helper cost, latency. About two minutes |
-| `tools\shots.ps1` | Screenshots over a painted background, with invented figures. `-Page Details`, `Nvidia` or `Models` for the other views. Use the debug build for the coloured material |
+| `tools\shots.ps1` | Screenshots over a painted background, with invented figures. `-Page Details` or `Models` for the other views. Needs the debug build. Use the debug build for the coloured material |

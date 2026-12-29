@@ -1,6 +1,6 @@
 # Project report
 
-23 December 2026, version 1.0.0. Version 1.0.1 fixes the widget being hidden under WacOS: see [the WacOS report](WACOS.md). Version 1.1.0 adds NVIDIA: see [its page](NVIDIA.md) and the last section here.
+23 December 2026, version 1.0.0. Version 1.0.1 fixes the widget being hidden under WacOS: see [the WacOS report](WACOS.md). Version 1.2.0 adds NVIDIA as a third provider: see [its page](NVIDIA.md) and the last section here.
 
 ## What was built
 
@@ -65,30 +65,31 @@ Main tools: Rust, clippy, PowerShell and Node.js test scripts, Codex CLI, Claude
 - Any program running as the same user could send the widget a false status line value.
 - Screenshots use the debug build over a painted background, with invented figures, so that nothing private is captured. The drawing code is the same.
 
-## Version 1.1.0: NVIDIA
+## Version 1.2.0: NVIDIA as an equal provider
 
-29 December 2026. A third provider in every view, usage by model, a searchable model list, notifications for refused requests, a switch in the settings and a section in Diagnostics.
+29 December 2026. Version 1.1.0 had counted NVIDIA use from another program's records on the PC. That was incomplete by design and has been removed, with its database reader, model catalogue, usage page and hour dots. NVIDIA is now asked directly and uses the same rings, rows, details and notifications as Claude and ChatGPT.
+
+The search for usage figures, with the answers of NVIDIA's servers, is on [its page](NVIDIA.md): there are none for an API key. Its published limits are shown, use is not.
 
 | Check | Result |
 |---|---|
-| Automated tests | 60 pass, 14 of them new, on real SQLite files and invented data |
-| `tools\nvidia.ps1`, packaged program | 28 of 28 |
-| Behaviour and stacking, packaged program | 23 of 23 (4 of them, Show Desktop, on the build before packaging) and 25 of 25 |
-| Figures | Equal to an independent query of the same database |
-| Before and after | [Benchmarks](BENCHMARKS.md#version-110) |
+| Automated tests | 56 pass |
+| `tools\nvidia.ps1`, a stand-in for NVIDIA's servers | 31 of 31 |
+| Behaviour and stacking, packaged program | 23 of 23 and 25 of 25 |
+| Real account | Key, membership, limits, models and states read |
+| Before and after | [Benchmarks](BENCHMARKS.md#version-120) |
 
-Codex studied how OpenCode writes its records and reviewed the adapters; one Claude agent researched NVIDIA's limits, another reviewed the interface and the engine.
+One Claude agent researched NVIDIA's interfaces, Codex reviewed the change.
 
 | Review finding | Decision |
 |---|---|
-| Steady writing could put a read off for ever | Fixed |
-| Opening a model at the end of the list hid it | Fixed |
-| "Works" and "Not tried" claimed too much | Now "Answered" and "No recent use" |
-| An incomplete OpenCode catalogue emptied part of the list | Fixed, with a test |
-| A read that broke off could skip rows | Fixed |
-| Icon handles leaked on an error path | Fixed |
-| A missing database shows zero | Rejected: it shows "No OpenCode data" |
+| Limits that could not be read counted as a success | Fixed: a failed read, old figures marked |
+| `claude.exe` and `codex.exe` inherited the NVIDIA key | Fixed: removed from their environment |
+| A new key left the old account's figures on disk | Fixed |
+| Off and on again during a read took the old answer | Fixed, for all three providers |
+| The development build could be pointed at any server | Fixed: only at this PC |
+| An empty entry in Credential Manager | Already handled |
 
-The status line check in `behaviour.ps1` failed in a UTF-8 console, for 1.0.1 as well: PowerShell had put a byte-order mark before the test's text. The script was corrected; the program was right.
+Found by testing: a pause NVIDIA asks for was not recognised, and *Refresh* would have ignored it. Both fixed.
 
-WacOS was not running for this version. The stacking code is unchanged and its 25 checks pass.
+Not tested: a real refusal or pause from NVIDIA, and typing a key into Windows' password dialog, which other programs cannot operate. The processing of what is typed has a test. WacOS was not running; the stacking code is unchanged.

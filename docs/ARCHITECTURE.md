@@ -7,8 +7,7 @@ One Rust process with two long-lived threads of its own.
  claude.exe  ──┤  engine thread  ── snapshot ──▶ UI thread ─ tray icon, notifications
  codex.exe   ──┤  (one wait call)                   └─ menu, drag, system events
  status line ──┤
- opencode.db ──┤
- model list  ──┘
+ NVIDIA      ──┘
 ```
 
 | File | Role |
@@ -16,10 +15,10 @@ One Rust process with two long-lived threads of its own.
 | `model.rs` | Limits, freshness, and which report replaces which |
 | `engine.rs` | When to ask and what to read; publishes snapshots |
 | `claude.rs`, `codex.rs` | One adapter per provider: account query and local records |
-| `opencode.rs`, `sqlite.rs` | NVIDIA usage from OpenCode's database, read-only |
-| `nvidia.rs` | The list of NVIDIA's models |
+| `nvidia.rs` | NVIDIA adapter: account, published limits, hosted models |
+| `net.rs`, `secret.rs` | HTTPS through WinHTTP; the API key in Credential Manager |
 | `watch.rs`, `tail.rs`, `child.rs` | Folder watching, reading appended lines, running a CLI briefly |
-| `panel.rs` | The NVIDIA pages |
+| `panel.rs` | The list of NVIDIA's models |
 | `ui.rs`, `gfx.rs`, `backdrop.rs`, `icons.rs` | Layout, drawing, wallpaper material, product icons |
 | `window.rs`, `alerts.rs`, `startup.rs`, `settings.rs`, `integration.rs` | Desktop behaviour and settings |
 
@@ -31,9 +30,9 @@ One Rust process with two long-lived threads of its own.
 
 **Follow open logs directly.** Windows reports an append only when the folder entry is updated, which can wait until the writer closes the file, and Codex keeps its log open. For 30 minutes after a log grows, its real length is checked every 0.8 s.
 
-**Windows' own SQLite and curl.** Reading OpenCode's database needs SQLite, and `winsqlite3.dll` is part of Windows. The model list is fetched by `curl.exe`, also part of Windows, for under a second a day; a TLS library would stay in memory for good. Neither adds to the download.
+**WinHTTP for NVIDIA.** It is part of Windows, follows its proxy settings and adds nothing to the download. A `curl.exe` started for the purpose would show the key on its command line. Redirects are off, so the key cannot travel on.
 
-**Counts instead of a gauge for NVIDIA.** There is no limit to measure against, and a guessed one would look like the real ones beside it. See [NVIDIA](NVIDIA.md).
+**Three equal providers.** Claude, ChatGPT and NVIDIA are the same `Provider` type and go through the same rings, rows, details and notifications. What NVIDIA does not report leaves the standard gauge empty; there is no drawing code of its own. See [NVIDIA](NVIDIA.md).
 
 **The picture tells what can be clicked.** While drawing, the pages note each area and what it does, so a click always matches what is on screen.
 
@@ -49,4 +48,4 @@ One Rust process with two long-lived threads of its own.
 
 ## Privacy
 
-Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences. From OpenCode's database only model names, counts, times and status codes are selected. Nothing is logged or sent. The one request the widget makes itself, for NVIDIA's public model list, carries no key and nothing about you.
+Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences. Nothing is logged. The only requests the widget makes itself go to NVIDIA, with your NVIDIA key where the account is concerned, and carry nothing else about you.

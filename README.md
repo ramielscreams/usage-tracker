@@ -1,17 +1,17 @@
 # Usage Widget
 
-A small Windows 11 desktop widget that shows how much of your Claude and ChatGPT allowance is left, and when it resets, next to your use of NVIDIA's models through OpenCode. It covers Claude, Claude Code, ChatGPT, OpenAI Codex and every model on NVIDIA's API.
+A small Windows 11 desktop widget that shows how much of your Claude and ChatGPT allowance is left, and when it resets, with NVIDIA's API limits next to them. It covers Claude, Claude Code, ChatGPT, OpenAI Codex and the models NVIDIA hosts.
 
 ![Medium, dark](docs/screenshots/medium-dark.png) ![Medium, light](docs/screenshots/medium-light.png)
 
-- One 1.9 MB executable. No runtime, browser engine or administrator rights needed.
+- One 1.8 MB executable. No runtime, browser engine or administrator rights needed.
 - Every percentage comes from the provider. Nothing is estimated, and old values are marked.
 - It never sends a prompt, so checking uses none of your allowance.
-- It never reads your sign-in files or conversations. Its only request of its own fetches NVIDIA's public list of models once a day, without a key.
+- It never reads your sign-in files or conversations. An NVIDIA API key is kept in Windows Credential Manager and sent to NVIDIA only.
 
 ## Install
 
-You need 64-bit Windows 11, plus Claude Code, the Codex CLI or OpenCode, already signed in.
+You need 64-bit Windows 11, plus Claude Code or the Codex CLI, already signed in, or an NVIDIA API key.
 
 Download `UsageWidget-<version>-x64.zip` from [Releases](https://github.com/ramielscreams/usage-tracker/releases/latest) and unpack it. The release page lists the SHA-256 of the file.
 
@@ -33,7 +33,6 @@ For the portable version, turn off *Launch at startup* and *Claude Code status l
 | Action | Result |
 |---|---|
 | Click | Show or hide details |
-| Click on NVIDIA | Usage by model, and the list of all models |
 | Drag | Move; snaps to screen edges |
 | Right-click, or right-click the tray icon | Menu |
 | Hover over the tray icon | Summary |
@@ -45,21 +44,24 @@ What the display means:
 - **Colour:** green, then orange, then red as an allowance runs low.
 - **Grey with "As of 14:05":** the last confirmed value. It has not been confirmed since then.
 - **"—" with "Updating":** the window has reset and the new value is not in yet.
-- **Dots around the NVIDIA icon:** the hours of today, lit when requests were made. NVIDIA reports no limits, so there is no gauge.
-- **Notifications:** at 75%, 90% and 100% used, and when a limit that passed 75% resets. Each appears once per window. For NVIDIA, when a request is refused, at most once an hour per model and reason.
+- **An empty ring with "—" and "Max 10,000":** NVIDIA publishes this limit but does not report how much of it is used. [Why](docs/NVIDIA.md)
+- **Notifications:** at 75%, 90% and 100% used, and when a limit that passed 75% resets. Each appears once per window.
 
 ## Configure
 
-Everything is in the menu. The choices are saved in `%LOCALAPPDATA%\UsageWidget\settings.json`, together with the last confirmed figures. No password or token is stored.
+Everything is in the menu. The choices are saved in `%LOCALAPPDATA%\UsageWidget\settings.json`, together with the last confirmed figures. No password, token or key is in it.
 
 | Environment variable | Effect |
 |---|---|
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Respected, if you keep Claude Code's or Codex's folder somewhere else |
+| `NVIDIA_API_KEY` | Used for NVIDIA, unless you save a key in the widget |
 | `USAGE_WIDGET_DATA` | Another folder for the widget's settings; used by the tests |
 
-**NVIDIA models.** The list can be searched by name, developer or type and filtered; a click on a model shows its size, access and use, and the star marks a favourite. In the menu, *NVIDIA models* opens it ready for typing. Escape goes back.
+**NVIDIA.** With `NVIDIA_API_KEY` set there is nothing to do. Otherwise choose *Integration settings > NVIDIA API key* and paste your key into Windows' password dialog; it goes to Windows Credential Manager. Leave the field empty to remove it.
 
-![NVIDIA usage](docs/screenshots/medium-dark-nvidia.png) ![NVIDIA models](docs/screenshots/medium-light-models.png)
+*NVIDIA models* in the menu lists what NVIDIA hosts and which models are running, with search, filters and favourites. Escape goes back.
+
+![Details](docs/screenshots/medium-dark-details.png) ![NVIDIA models](docs/screenshots/medium-light-models.png)
 
 ## Supported integrations
 
@@ -67,11 +69,11 @@ Everything is in the menu. The choices are saved in `%LOCALAPPDATA%\UsageWidget\
 |---|---|---|
 | Claude, Claude Code | Session and weekly limits, model limits, resets, share per product, tokens on this PC | Installed `claude.exe` (2.1.355 tested) and its session files |
 | ChatGPT, Codex | Session and weekly limits, resets, credits, tokens | Installed `codex.exe` (0.177.3 tested) and its session files |
-| NVIDIA API, through OpenCode | Requests, tokens, failures and rate-limit events per model; all hosted models. [Details](docs/NVIDIA.md) | OpenCode's local database (Desktop 2.6.7 tested), NVIDIA's public model list |
+| NVIDIA API | Daily and per-minute limits, key and membership, hosted models and their state. No usage: NVIDIA does not report it. [Details](docs/NVIDIA.md) | NVIDIA's servers, with your API key |
 | Claude Code status line | Faster updates, context window, cost estimate | Optional, off by default |
 | Desktops | Explorer, and WacOS (build 72 tested) | [Details](docs/WACOS.md) |
 
-Nothing needs setting up. The widget asks the installed `claude.exe` and `codex.exe` for account usage and follows the session files they already write. OpenCode's records are read directly; OpenCode does not need to run.
+For Claude and ChatGPT nothing needs setting up. The widget asks the installed `claude.exe` and `codex.exe` for account usage and follows the session files they already write.
 
 **Optional: Claude Code status line feed** (Integration settings). It adds the context window size and Claude Code's own cost estimate, and updates limits as soon as a terminal session gets a reply. It is off by default.
 
@@ -92,9 +94,9 @@ Release build on an Intel Core i7-14650HX with Windows 11 build 26300:
 |---|---|
 | Start to visible | about 0.2 s |
 | Memory, private | 8–10 MB (40 MB with shared Windows libraries) |
-| CPU, quiet | 0–0.4% of one core |
+| CPU, quiet | 0–0.2% of one core |
 | GPU, disk writes when idle | 0 |
-| New log entry to screen | about 0.3 s; OpenCode request 0.4 s |
+| New log entry to screen | about 0.3 s |
 | **Provider commands, per read** | **`claude.exe` up to 186 MB for 2 s; `codex.exe` writes 612 KB** |
 
 The widget starts those commands at most every 15 minutes, or every 3 minutes for Claude while Claude Code is working. Method and details: [BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -121,14 +123,14 @@ cargo build --release
 | "Not installed" | Install Claude Code or the Codex CLI. The ChatGPT and Claude apps alone are not enough |
 | "Unavailable", or grey figures | The provider did not answer. Check the connection and update the CLI; *Diagnostics* in the menu names the reason |
 | Windows warns before the first run | The program is not code-signed. Compare the zip's SHA-256 with the release page: `Get-FileHash <file>` |
-| NVIDIA: "No OpenCode data" | OpenCode has not been used by this Windows account, or its data folder was moved without `XDG_DATA_HOME` |
-| NVIDIA: "Not available" | NVIDIA refused the last request (404 or 410): the model is not open to your account, or is gone |
+| NVIDIA: "No API key" | Add it under *Integration settings*, or set `NVIDIA_API_KEY` |
+| NVIDIA: "Key refused" | The key is wrong, expired or deleted. Create one on build.nvidia.com and save it |
 | Start over | Quit, delete `%LOCALAPPDATA%\UsageWidget\settings.json`, start again |
 
 ## Limitations
 
 - The Claude reading uses a Claude Code interface that Anthropic marks **experimental**. If it changes, the widget shows "Unavailable" rather than a wrong number.
-- NVIDIA reports no limits, credits or resets, so none are shown. Use of the same key outside OpenCode is not visible.
+- NVIDIA reports no usage, remaining allowance, credits or resets for an API key, so the widget shows none. Its published limits are "up to" and can be lower for a model.
 - Neither Anthropic nor OpenAI reports token counts for normal Claude or ChatGPT chats.
 - Use on another device appears at the next read: at most 15 minutes, or 3 minutes while Claude Code is working. Local Codex use appears within a second.
 - The background is a blurred copy of your wallpaper, not live blur of what is behind it. Windows' own blur rendered as flat black on the test PC.
@@ -138,4 +140,4 @@ More: [capability and accuracy](docs/CAPABILITIES.md) · [NVIDIA](docs/NVIDIA.md
 
 ## Licence
 
-[MIT](LICENSE). The Inter typeface is under the [SIL Open Font License](assets/fonts/Inter-LICENSE.txt). This is an independent project, not affiliated with Anthropic, OpenAI, NVIDIA or OpenCode; their names and logos belong to them.
+[MIT](LICENSE). The Inter typeface is under the [SIL Open Font License](assets/fonts/Inter-LICENSE.txt). This is an independent project, not affiliated with Anthropic, OpenAI or NVIDIA; their names and logos belong to them.
