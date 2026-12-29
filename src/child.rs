@@ -39,8 +39,9 @@ impl JsonChild {
         for (k, _) in std::env::vars_os() {
             let name = k.to_string_lossy().to_ascii_uppercase();
             let keep = matches!(name.as_str(), "CLAUDE_CONFIG_DIR" | "CODEX_HOME");
+            // They have no use for the NVIDIA key.
             if !keep
-                && ["CLAUDE", "ANTHROPIC_", "CODEX_"]
+                && ["CLAUDE", "ANTHROPIC_", "CODEX_", "NVIDIA_API_KEY"]
                     .iter()
                     .any(|p| name.starts_with(p))
             {

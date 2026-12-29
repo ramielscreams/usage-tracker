@@ -26,12 +26,12 @@ use windows::core::*;
 use crate::backdrop::Backdrop;
 use crate::engine::{self, Handle, Msg};
 use crate::gfx::{MARGIN, Surface};
-use crate::model::{Nvidia, Provider, Snapshot, Status};
+use crate::model::{Provider, Snapshot, Status};
 use crate::nvidia::{Model, kind};
 use crate::settings::{Appearance, Settings, Size};
 use crate::time::now_ms;
 use crate::ui::{self, Action, Browse, Icons, Page, Theme, View};
-use crate::{alerts, integration, panel, startup};
+use crate::{alerts, integration, panel, secret, startup};
 
 pub const CLASS: PCWSTR = w!("UsageWidgetWindow");
 const TITLE: PCWSTR = w!("Usage Widget");
@@ -148,14 +148,7 @@ pub fn run() -> Result<()> {
         let snap = Snapshot {
             anthropic: restore(settings.claude, &settings.last_anthropic),
             openai: restore(settings.codex, &settings.last_openai),
-            nvidia: Nvidia {
-                status: if settings.nvidia {
-                    Status::Starting
-                } else {
-                    Status::Off
-                },
-                ..Default::default()
-            },
+            nvidia: restore(settings.nvidia, &settings.last_nvidia),
             ..Default::default()
         };
         let target = hwnd.0 as usize;
@@ -813,16 +806,12 @@ impl App {
             &mut self.settings.alerted,
             now,
         ));
-        let mut seen = std::mem::take(&mut self.settings.alerted);
-        let view = self.view(now, Theme::new(true, false, false));
-        let name = |m: &_| view.model_name(m);
-        all.extend(alerts::check_nvidia(
+        all.extend(alerts::check(
+            "NVIDIA",
             &self.snap.nvidia,
-            name,
-            &mut seen,
+            &mut self.settings.alerted,
             now,
         ));
-        self.settings.alerted = seen;
         if self.settings.notifications {
             for a in all {
                 let mut d = self.tray();
@@ -842,6 +831,8 @@ impl App {
         self.settings.last_anthropic =
             Some(self.snap.anthropic.clone()).filter(|p| !p.limits.is_empty());
         self.settings.last_openai = Some(self.snap.openai.clone()).filter(|p| !p.limits.is_empty());
+        self.settings.last_nvidia =
+            Some(self.snap.nvidia.clone()).filter(|p| !p.limits.is_empty() || !p.caps.is_empty());
         self.settings.save();
     }
 
@@ -857,6 +848,7 @@ impl App {
         for (name, p) in [
             ("Claude", &self.snap.anthropic),
             ("ChatGPT", &self.snap.openai),
+            ("NVIDIA", &self.snap.nvidia),
         ] {
             let _ = write!(
                 s,
@@ -876,35 +868,29 @@ impl App {
                     (now - l.at) / 1000
                 );
             }
-        }
-        let n = &self.snap.nvidia;
-        let _ = writeln!(
-            s,
-            "\nNVIDIA: {:?}, counted from OpenCode's records on this PC; NVIDIA reports no limits",
-            n.status
-        );
-        for m in n.models.iter().take(6) {
-            let u = &m.spans[2];
-            let _ = writeln!(
-                s,
-                "  {:?} {}: {} requests, {} failed, {} tokens in 30 days, last problem {}",
-                m.host,
-                m.id,
-                u.requests,
-                u.failed,
-                u.tokens.total(),
-                m.fault.map_or("none", |f| f.1.label())
-            );
+            for c in &p.caps {
+                let _ = writeln!(
+                    s,
+                    "  {} limit: up to {} requests, use not reported, {}s ago",
+                    c.label,
+                    c.max,
+                    (now - c.at) / 1000
+                );
+            }
         }
         let path = |p: Option<std::path::PathBuf>| {
             p.map_or("not found".into(), |p| p.display().to_string())
         };
         let _ = write!(
             s,
-            "\nClaude Code: {}\nCodex: {}\nOpenCode database: {}\nStatus line feed: {}\nData folder: {}\n\n{}\n\nPress Ctrl+C to copy.",
+            "\nClaude Code: {}\nCodex: {}\nNVIDIA API key: {}\nStatus line feed: {}\nData folder: {}\n\n{}\n\nPress Ctrl+C to copy.",
             path(crate::claude::find_exe()),
             path(crate::codex::find_exe()),
-            path(Some(crate::opencode::database()).filter(|p| p.is_file())),
+            match (secret::stored(), secret::key()) {
+                (Some(_), _) => "in Windows Credential Manager",
+                (_, Some(_)) => "from the environment",
+                _ => "not found",
+            },
             if integration::installed() {
                 "installed"
             } else {
@@ -997,6 +983,7 @@ mod cmd {
     pub const CODEX: u32 = 41;
     pub const STATUSLINE: u32 = 42;
     pub const NVIDIA: u32 = 43;
+    pub const KEY: u32 = 44;
     pub const DIAG: u32 = 50;
     pub const QUIT: u32 = 51;
 }
@@ -1055,13 +1042,9 @@ fn show_menu(hwnd: HWND, at: POINT) {
             w!("Read ChatGPT and Codex usage"),
             s.codex,
         );
-        item(
-            integ,
-            cmd::NVIDIA,
-            w!("Read NVIDIA usage from OpenCode"),
-            s.nvidia,
-        );
+        item(integ, cmd::NVIDIA, w!("Read NVIDIA account"), s.nvidia);
         line(integ);
+        item(integ, cmd::KEY, w!("NVIDIA API key…"), false);
         item(
             integ,
             cmd::STATUSLINE,
@@ -1153,9 +1136,28 @@ fn command(hwnd: HWND, id: u32) {
                 if a.hidden {
                     a.set_hidden(false);
                 }
-                a.act(Action::Models);
+                a.show(Page::Models(Browse::default()));
             });
             choose(hwnd, Action::Search); // Ready to type: the way in without a mouse.
+        }
+        cmd::KEY => {
+            let changed = secret::ask(hwnd).and_then(|key| {
+                let done = match key.as_deref() {
+                    None => return Ok(false),
+                    Some("") => secret::forget(),
+                    Some(k) => secret::store(k),
+                };
+                done.map(|_| true).map_err(|e| e.message().to_string())
+            });
+            match changed {
+                Ok(true) => drop(with(|a| {
+                    a.snap.nvidia = Provider::default(); // The next start must not show the old account.
+                    a.save();
+                    a.engine.send(Msg::NewKey);
+                })),
+                Ok(false) => {}
+                Err(e) => message(&e, MB_ICONWARNING),
+            }
         }
         cmd::QUIT => {
             let _ = unsafe { DestroyWindow(hwnd) };
@@ -1235,7 +1237,7 @@ fn choose(hwnd: HWND, action: Action) {
     let filter = |browse: fn(&mut Browse) -> &mut Option<String>, of: fn(&Model) -> &str| {
         let Some((names, now)) = with(|a| {
             let now = a.browse().and_then(|b| browse(b).clone());
-            (panel::choices(&a.snap.nvidia, of), now)
+            (panel::choices(&a.snap.models, of), now)
         }) else {
             return;
         };
@@ -1337,7 +1339,7 @@ impl App {
         match self.page {
             Page::Main => self.show(Page::Details),
             Page::Models(_) => {} // A near miss should not close the list.
-            _ => self.show(Page::Main),
+            Page::Details => self.show(Page::Main),
         }
         None
     }
@@ -1345,13 +1347,6 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::Back => return self.show(Page::Main),
-            Action::Nvidia => return self.show(Page::Nvidia),
-            Action::Models => {
-                if self.browse().is_none() {
-                    self.show(Page::Models(Browse::default()));
-                }
-                return;
-            }
             Action::Star(id) => {
                 let all = &mut self.settings.favourites;
                 match all.iter().position(|f| *f == id) {
@@ -1362,7 +1357,7 @@ impl App {
             }
             Action::Open(id) => {
                 let Page::Models(b) = &self.page else { return };
-                let list = panel::entries(&self.snap.nvidia, &self.settings.favourites, b);
+                let list = panel::entries(&self.snap.models, &self.settings.favourites, b);
                 let at = list.iter().position(|m| m.id == id).unwrap_or(0);
                 let Some(b) = self.browse() else { return };
                 let same = b.open.as_ref() == Some(&id);
@@ -1386,7 +1381,7 @@ impl App {
 
     fn scroll(&mut self, by: isize) {
         let Page::Models(b) = &self.page else { return };
-        let n = panel::entries(&self.snap.nvidia, &self.settings.favourites, b).len();
+        let n = panel::entries(&self.snap.models, &self.settings.favourites, b).len();
         // The last screenful stays full. An opened model takes the place of four more.
         let rows = panel::FULL - if b.open.is_some() { 4 } else { 0 };
         let max = n.saturating_sub(rows);
@@ -1560,6 +1555,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })),
             WM_CAPTURECHANGED => drop(with(|a| a.drag.take_if(|_| lp.0 != hwnd.0 as isize))),
             WM_RBUTTONUP => show_menu(hwnd, cursor()),
+            // The test scripts cannot operate a menu.
+            WM_COMMAND if cfg!(debug_assertions) => command(hwnd, wp.0 as u32),
             WM_TRAY => match lp.0 as u32 & 0xFFFF {
                 WM_CONTEXTMENU => show_menu(hwnd, cursor()),
                 NIN_SELECT | NIN_KEYSELECT => drop(with(|a| a.set_hidden(!a.hidden))),

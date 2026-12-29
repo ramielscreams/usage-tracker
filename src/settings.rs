@@ -49,6 +49,7 @@ pub struct Settings {
     pub alerted: BTreeMap<String, Alerted>,
     pub last_anthropic: Option<Provider>,
     pub last_openai: Option<Provider>,
+    pub last_nvidia: Option<Provider>,
 }
 
 impl Default for Settings {
@@ -68,6 +69,7 @@ impl Default for Settings {
             alerted: BTreeMap::new(),
             last_anthropic: None,
             last_openai: None,
+            last_nvidia: None,
         }
     }
 }

@@ -11,13 +11,10 @@ use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 
 use crate::model::*;
-use crate::nvidia::{self, Catalogue};
 use crate::time::{day_start, now_ms};
 use crate::watch::{Changes, Watcher};
-use crate::{claude, codex, opencode};
+use crate::{claude, codex, nvidia};
 
-/// Place of OpenCode's folder in `Engine::watchers`.
-const OPENCODE: usize = 3;
 const SEC: i64 = 1000;
 const MIN: i64 = 60 * SEC;
 /// Collect rapid file events for this long before reading and redrawing.
@@ -30,11 +27,6 @@ const FOLLOW_FOR: i64 = 30 * MIN;
 const IDLE_REFRESH: i64 = 15 * MIN;
 /// Claude session records carry no percentages, so local work asks for a read this often at most.
 const ACTIVE_REFRESH: i64 = 3 * MIN;
-/// With OpenCode open but silent for a while, its database log is only checked this often.
-const FOLLOW_SLOWLY: i64 = 10 * SEC;
-/// The list of NVIDIA models changes a few times a month.
-const CATALOGUE_REFRESH: i64 = 24 * 60 * MIN;
-const CATALOGUE_GAP: i64 = 5 * MIN;
 /// A manual refresh sooner than this after a successful one is ignored, to respect provider limits.
 const MANUAL_GAP: i64 = 10 * SEC;
 
@@ -50,8 +42,9 @@ pub enum Msg {
         codex: bool,
         nvidia: bool,
     },
-    /// The catalogue, and whether NVIDIA's list could be read.
-    Catalogue(Box<(Catalogue, bool)>),
+    /// The NVIDIA API key was replaced or removed.
+    NewKey,
+    Models(Vec<nvidia::Model>),
     Done(Which, Box<Result<Provider, Status>>),
     Quit,
 }
@@ -60,15 +53,20 @@ pub enum Msg {
 pub enum Which {
     Claude,
     Codex,
+    Nvidia,
 }
 
 /// When to ask one provider next.
 #[derive(Debug, Default)]
 struct Poll {
     next: i64,
+    /// The provider asked for no request before this, whoever wants one.
+    hold: i64,
     fails: u32,
     running: bool,
     enabled: bool,
+    /// The read under way began before the key or the switch changed.
+    stale: bool,
     pub reads: u32,
 }
 
@@ -82,9 +80,20 @@ impl Poll {
         self.next = now
             + match status {
                 // Retrying cannot help until the user signs in or installs something.
-                Status::SignedOut | Status::NotInstalled | Status::NoLimits => IDLE_REFRESH,
+                Status::SignedOut
+                | Status::NotInstalled
+                | Status::NoLimits
+                | Status::NoKey
+                | Status::KeyRefused => IDLE_REFRESH,
+                Status::Wait(s) => {
+                    self.hold = now + s * SEC;
+                    s * SEC
+                }
                 _ => backoff(self.fails),
             };
+    }
+    fn due(&self) -> i64 {
+        self.next.max(self.hold)
     }
     fn sooner(&mut self, at: i64) {
         // A pending backoff is never shortened by activity.
@@ -95,7 +104,7 @@ impl Poll {
 }
 
 /// Actual length and time of the last write, which the folder entry can lag behind.
-pub fn length(p: &Path) -> Option<(u64, i64)> {
+fn length(p: &Path) -> Option<(u64, i64)> {
     let m = File::open(p).ok()?.metadata().ok()?;
     let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
     Some((m.len(), at.ok()?.as_millis() as i64))
@@ -180,17 +189,11 @@ pub fn start(
                     enabled: codex_on,
                     ..Default::default()
                 },
-                watchers: [None, None, None, None],
-                opencode: opencode::Local::default(),
-                nvidia_on,
-                opencode_log: None,
-                next_opencode: 0,
-                opencode_changed: true,
-                catalogue: Arc::new(Catalogue::load(&nvidia::file())),
-                next_catalogue: None,
-                catalogue_running: false,
-                catalogue_fails: 0,
-                catalogue_tried: 0,
+                watchers: [None, None, None],
+                nvidia_poll: Poll {
+                    enabled: nvidia_on,
+                    ..Default::default()
+                },
                 followed: HashMap::new(),
                 next_follow: 0,
                 paused: false,
@@ -210,21 +213,9 @@ struct Engine {
     codex: codex::Local,
     claude_poll: Poll,
     codex_poll: Poll,
-    /// Claude transcripts, Claude session status, Codex rollouts, OpenCode's database.
-    watchers: [Option<Watcher>; 4],
-    opencode: opencode::Local,
-    nvidia_on: bool,
-    /// Length and time of the database log when last looked at. It stays open while OpenCode
-    /// runs, so Windows reports most of its changes late.
-    opencode_log: Option<(u64, i64)>,
-    next_opencode: i64,
-    opencode_changed: bool,
-    catalogue: Arc<Catalogue>,
-    /// `None` until the first look at how old the saved one is.
-    next_catalogue: Option<i64>,
-    catalogue_running: bool,
-    catalogue_fails: u32,
-    catalogue_tried: i64,
+    nvidia_poll: Poll,
+    /// Claude transcripts, Claude session status, Codex rollouts.
+    watchers: [Option<Watcher>; 3],
     /// Logs that grew lately: length and time of the last growth.
     followed: HashMap<PathBuf, (u64, i64)>,
     next_follow: i64,
@@ -234,10 +225,11 @@ struct Engine {
 
 impl Engine {
     fn run(mut self) {
+        // Left by version 1.1.0, which took NVIDIA figures from another program's records.
+        let _ = std::fs::remove_file(crate::settings::data_dir().join("nvidia-models.json"));
         let mut day = day_start(now_ms());
         self.open_watchers();
         self.scan(day);
-        self.read_opencode(now_ms());
         self.publish();
         let mut changed: HashSet<PathBuf> = HashSet::new();
         let (mut flush_at, mut dirty) = (None::<i64>, false);
@@ -248,7 +240,6 @@ impl Engine {
             if now >= midnight || now < day {
                 day = day_start(now);
                 self.scan(day);
-                self.opencode_changed = true;
                 dirty = true;
             }
             if flush_at.is_some_and(|t| now >= t) {
@@ -264,35 +255,22 @@ impl Engine {
                     dirty = true;
                 }
             }
-            dirty |= self.read_opencode(now);
             // A tool used for the first time creates its folder only then.
             if self.watchers.iter().any(Option::is_none) && now >= next_open {
                 next_open = now + MIN;
                 dirty |= self.reopen();
             }
             self.poll(now);
-            self.refresh_catalogue(now);
             if std::mem::take(&mut dirty) {
                 self.publish();
             }
 
-            // Figures that change by the clock alone.
-            let change = [self.codex.next_timeout(now), self.nvidia_change(now)]
+            // Sessions that count as idle by the clock alone.
+            let change = self.codex.next_timeout(now);
+            let mut wake = midnight;
+            for t in [flush_at, self.next_poll(), self.next_follow(), change]
                 .into_iter()
                 .flatten()
-                .min();
-            let mut wake = midnight;
-            for t in [
-                flush_at,
-                self.next_poll(),
-                self.next_follow(),
-                change,
-                self.next_opencode(),
-                self.next_catalogue
-                    .filter(|_| self.nvidia_on && !self.catalogue_running && !self.paused),
-            ]
-            .into_iter()
-            .flatten()
             {
                 wake = wake.min(t);
             }
@@ -303,7 +281,7 @@ impl Engine {
             if self.watchers.iter().any(Option::is_none) {
                 wake = wake.min(next_open);
             }
-            let slots: Vec<usize> = (0..4).filter(|i| self.watchers[*i].is_some()).collect();
+            let slots: Vec<usize> = (0..3).filter(|i| self.watchers[*i].is_some()).collect();
             let mut handles = vec![HANDLE(self.h.event as _)];
             handles.extend(
                 slots
@@ -323,31 +301,12 @@ impl Engine {
                 }
             } else if let Some(&slot) = slots.get(index.wrapping_sub(1)) {
                 let got = self.watchers[slot].as_mut().unwrap().take();
-                if slot == OPENCODE {
-                    // Its folder also holds files of no interest here.
-                    let database = |p: &PathBuf| {
-                        let name = p.file_name().unwrap_or_default().to_string_lossy();
-                        name.starts_with("opencode.db") && !name.ends_with("-shm")
-                    };
-                    if !matches!(&got, Changes::Files(f) if !f.iter().any(database)) {
-                        // Steady writing must not put the read off for ever.
-                        let soon = now_ms() + COALESCE_MS;
-                        if !std::mem::replace(&mut self.opencode_changed, true) {
-                            self.next_opencode = soon;
-                        }
-                        self.next_opencode = self.next_opencode.min(soon);
-                    }
-                    if matches!(got, Changes::Lost) {
-                        self.watchers[slot] = None;
-                    }
-                } else {
-                    match got {
-                        Changes::Files(f) => changed.extend(f),
-                        Changes::Overflow => self.scan(day),
-                        Changes::Lost => self.watchers[slot] = None,
-                    }
-                    flush_at.get_or_insert(now_ms() + COALESCE_MS);
+                match got {
+                    Changes::Files(f) => changed.extend(f),
+                    Changes::Overflow => self.scan(day),
+                    Changes::Lost => self.watchers[slot] = None,
                 }
+                flush_at.get_or_insert(now_ms() + COALESCE_MS);
             }
             if change.is_some_and(|t| now_ms() >= t) {
                 dirty = true;
@@ -362,7 +321,6 @@ impl Engine {
             (claude::config_dir().join("projects"), true),
             (claude::config_dir().join("sessions"), false),
             (codex::home_dir().join("sessions"), true),
-            (opencode::data_dir(), false),
         ];
         for (slot, (path, recursive)) in self.watchers.iter_mut().zip(targets) {
             if slot.is_none() {
@@ -376,7 +334,6 @@ impl Engine {
     fn reopen(&mut self) -> bool {
         let opened = self.open_watchers();
         if opened {
-            self.opencode_changed = true;
             self.scan(day_start(now_ms()));
         }
         opened
@@ -390,52 +347,6 @@ impl Engine {
         for p in self.codex.logs() {
             follow(&mut self.followed, p, now);
         }
-    }
-
-    /// When to look at OpenCode's database log again. Without that file nobody is writing.
-    fn next_opencode(&self) -> Option<i64> {
-        (self.nvidia_on && !self.paused && (self.opencode_changed || self.opencode_log.is_some()))
-            .then_some(self.next_opencode)
-    }
-
-    fn nvidia_change(&self, now: i64) -> Option<i64> {
-        self.opencode.next_change(now).filter(|_| self.nvidia_on)
-    }
-
-    /// Read OpenCode's records if they changed. Returns whether they did.
-    fn read_opencode(&mut self, now: i64) -> bool {
-        if self.next_opencode().is_none_or(|t| now < t) {
-            return false;
-        }
-        let log = length(&opencode::log_file());
-        let changed = std::mem::take(&mut self.opencode_changed) || log != self.opencode_log;
-        self.opencode_log = log;
-        let lately = log.is_some_and(|(_, at)| now - at < FOLLOW_FOR);
-        self.next_opencode = now + if lately { FOLLOW_EVERY } else { FOLLOW_SLOWLY };
-        if changed && !self.opencode.read(now) {
-            self.opencode_changed = true; // Locked for the moment.
-            self.next_opencode = now + 2 * SEC;
-            return false;
-        }
-        changed
-    }
-
-    fn refresh_catalogue(&mut self, now: i64) {
-        // Wait a little at the start, so the first picture is not held up.
-        let due = *self.next_catalogue.get_or_insert_with(|| {
-            let last = self.catalogue.checked.unwrap_or(0);
-            (last + CATALOGUE_REFRESH).max(now + 3 * SEC)
-        });
-        if !self.nvidia_on || self.paused || self.catalogue_running || now < due {
-            return;
-        }
-        let h = self.h.clone();
-        self.catalogue_tried = now;
-        self.catalogue_running = std::thread::Builder::new()
-            .stack_size(256 << 10)
-            .spawn(move || h.send(Msg::Catalogue(Box::new(nvidia::refresh(true, now_ms())))))
-            .is_ok();
-        self.next_catalogue = Some(now + CATALOGUE_REFRESH);
     }
 
     fn next_follow(&self) -> Option<i64> {
@@ -490,26 +401,23 @@ impl Engine {
                 for (p, last) in [
                     (&mut self.claude_poll, self.snap.anthropic.synced_at),
                     (&mut self.codex_poll, self.snap.openai.synced_at),
+                    (&mut self.nvidia_poll, self.snap.nvidia.synced_at),
                 ] {
                     if p.fails > 0 || last.is_none_or(|l| now - l > MANUAL_GAP) {
                         p.next = now;
                     }
                 }
-                (self.opencode_changed, self.next_opencode) = (true, now);
-                if now - self.catalogue_tried > CATALOGUE_GAP {
-                    self.next_catalogue = Some(now);
-                }
                 false
             }
             Msg::Reconnected => {
                 self.reopen();
-                for p in [&mut self.claude_poll, &mut self.codex_poll] {
+                for p in [
+                    &mut self.claude_poll,
+                    &mut self.codex_poll,
+                    &mut self.nvidia_poll,
+                ] {
                     p.fails = 0;
                     p.next = p.next.min(now + 3 * SEC); // Give the network a moment.
-                }
-                (self.opencode_changed, self.next_opencode) = (true, now);
-                if self.catalogue_fails > 0 {
-                    self.next_catalogue = Some(now + 5 * SEC);
                 }
                 true
             }
@@ -517,32 +425,18 @@ impl Engine {
                 self.paused = p;
                 false
             }
-            Msg::Catalogue(c) => {
-                let (c, ok) = *c;
-                self.catalogue_running = false;
-                self.catalogue_fails = if ok { 0 } else { self.catalogue_fails + 1 };
-                if !ok {
-                    self.next_catalogue = Some(now + ((10 * MIN) << self.catalogue_fails.min(4)));
-                }
-                self.catalogue = Arc::new(c);
-                true
-            }
             Msg::Enabled {
                 claude,
                 codex,
                 nvidia,
             } => {
-                if nvidia != self.nvidia_on {
-                    self.nvidia_on = nvidia;
-                    self.opencode = Default::default();
-                    (self.opencode_changed, self.next_opencode) = (true, now);
-                }
                 for (p, cur, on) in [
                     (&mut self.claude_poll, &mut self.snap.anthropic, claude),
                     (&mut self.codex_poll, &mut self.snap.openai, codex),
+                    (&mut self.nvidia_poll, &mut self.snap.nvidia, nvidia),
                 ] {
                     if on != p.enabled {
-                        (p.next, p.fails) = (now, 0);
+                        (p.next, p.fails, p.stale) = (now, 0, p.running);
                         *cur = Provider {
                             status: if on { Status::Starting } else { Status::Off },
                             ..Default::default()
@@ -560,6 +454,18 @@ impl Engine {
                 }
                 true
             }
+            Msg::Models(m) => {
+                self.snap.models = Arc::new(m);
+                true
+            }
+            Msg::NewKey => {
+                let p = &mut self.nvidia_poll;
+                (p.next, p.hold, p.fails, p.stale) = (now, 0, 0, p.running);
+                if self.nvidia_poll.enabled {
+                    self.snap.nvidia = Provider::default();
+                }
+                true
+            }
             Msg::Done(which, result) => {
                 self.finished(which, *result, now);
                 true
@@ -573,10 +479,16 @@ impl Engine {
         let (poll, cur) = match which {
             Which::Claude => (&mut self.claude_poll, &mut self.snap.anthropic),
             Which::Codex => (&mut self.codex_poll, &mut self.snap.openai),
+            Which::Nvidia => (&mut self.nvidia_poll, &mut self.snap.nvidia),
         };
         poll.running = false;
+        let stale = std::mem::take(&mut poll.stale);
         if !poll.enabled {
             return; // Turned off while the read was under way.
+        }
+        if stale {
+            poll.next = now;
+            return;
         }
         match result {
             Ok(new) => {
@@ -586,6 +498,8 @@ impl Engine {
                 }
                 cur.set_account(new.account);
                 cur.merge(new.limits, true);
+                cur.caps = new.caps;
+                cur.extra = new.extra;
                 cur.status = Status::Ok;
                 cur.unverified_since = None;
                 cur.plan = new.plan.or(cur.plan.take());
@@ -597,7 +511,7 @@ impl Engine {
             Err(s) => {
                 crate::debug(format_args!("{which:?} read failed: {s:?}"));
                 poll.failed(now, &s);
-                if matches!(s, Status::SignedOut | Status::NoLimits) {
+                if matches!(s, Status::SignedOut | Status::NoLimits | Status::NoKey) {
                     // Another account's numbers must not linger.
                     *cur = Provider::default();
                 }
@@ -611,27 +525,25 @@ impl Engine {
         if self.paused {
             return None;
         }
-        [
-            (&self.claude_poll, &self.snap.anthropic),
-            (&self.codex_poll, &self.snap.openai),
-        ]
-        .iter()
-        .filter(|(p, _)| p.enabled && !p.running)
-        .map(|(p, _)| p.next)
-        .min()
+        [&self.claude_poll, &self.codex_poll, &self.nvidia_poll]
+            .iter()
+            .filter(|p| p.enabled && !p.running)
+            .map(|p| p.due())
+            .min()
     }
 
     fn poll(&mut self, now: i64) {
-        for which in [Which::Claude, Which::Codex] {
+        for which in [Which::Claude, Which::Codex, Which::Nvidia] {
             let (p, provider) = match which {
                 Which::Claude => (&mut self.claude_poll, &self.snap.anthropic),
                 Which::Codex => (&mut self.codex_poll, &self.snap.openai),
+                Which::Nvidia => (&mut self.nvidia_poll, &self.snap.nvidia),
             };
             // Ask again just after a window rolls over; its old value no longer applies.
             if let Some(r) = provider.next_reset(now) {
                 p.sooner(r * 1000 + 5 * SEC);
             }
-            if self.paused || !p.enabled || p.running || now < p.next {
+            if self.paused || !p.enabled || p.running || now < p.due() {
                 continue;
             }
             p.running = true;
@@ -640,7 +552,7 @@ impl Engine {
             let spawned = std::thread::Builder::new()
                 .stack_size(256 << 10)
                 .spawn(move || {
-                    let r = read_account(which, last);
+                    let r = read_account(which, last, &h);
                     h.send(Msg::Done(which, Box::new(r)));
                 });
             if spawned.is_err() {
@@ -654,40 +566,24 @@ impl Engine {
         let now = now_ms();
         self.snap.claude_code = self.claude.agent();
         self.snap.codex = self.codex.agent(now);
-        self.snap.nvidia = if self.nvidia_on {
-            self.opencode.summary(now)
-        } else {
-            Nvidia {
-                status: Status::Off,
-                ..Default::default()
-            }
-        };
-        self.snap.nvidia.catalogue = self.catalogue.clone();
-        let listed = self.catalogue.models.iter().filter(|m| m.listed).count();
-        let checked = self.catalogue.checked.map(|t| (now - t) / MIN);
-        let d = format!(
-            "Provider reads since start: Claude {}, Codex {}\nConsecutive failures: Claude {}, Codex {}\n\
-             Next read in: Claude {}s, Codex {}s\nUnreadable records skipped: Claude {}, Codex {}\n\
-             Folders watched: {} of 4\nOpenCode database reads: {}, {}\n\
-             NVIDIA models: {} listed, {} known, checked {} min ago, {} failed checks",
-            self.claude_poll.reads,
-            self.codex_poll.reads,
-            self.claude_poll.fails,
-            self.codex_poll.fails,
-            (self.claude_poll.next - now).max(0) / 1000,
-            (self.codex_poll.next - now).max(0) / 1000,
+        let mut d = String::new();
+        for (name, p) in [
+            ("Claude", &self.claude_poll),
+            ("Codex", &self.codex_poll),
+            ("NVIDIA", &self.nvidia_poll),
+        ] {
+            d += &format!(
+                "{name}: {} reads since start, {} failures in a row, next in {}s\n",
+                p.reads,
+                p.fails,
+                (p.due() - now).max(0) / 1000
+            );
+        }
+        d += &format!(
+            "Unreadable records skipped: Claude {}, Codex {}\nFolders watched: {} of 3",
             self.claude.skipped,
             self.codex.skipped,
             self.watchers.iter().flatten().count(),
-            self.opencode.reads,
-            match self.opencode_log {
-                Some(_) => "OpenCode has it open",
-                None => "not in use",
-            },
-            listed,
-            self.catalogue.models.len(),
-            checked.map_or("—".into(), |m| m.to_string()),
-            self.catalogue_fails,
         );
         *self.h.diagnostics.lock().unwrap_or_else(|e| e.into_inner()) = d;
         let mut shared = self.h.snapshot.lock().unwrap_or_else(|e| e.into_inner());
@@ -699,7 +595,7 @@ impl Engine {
     }
 }
 
-fn read_account(which: Which, last: i64) -> Result<Provider, Status> {
+fn read_account(which: Which, last: i64, h: &Handle) -> Result<Provider, Status> {
     let cwd = crate::settings::data_dir();
     let _ = std::fs::create_dir_all(&cwd);
     match which {
@@ -719,6 +615,13 @@ fn read_account(which: Which, last: i64) -> Result<Provider, Status> {
             &cwd,
             now_ms,
         ),
+        Which::Nvidia => {
+            let (account, models) = nvidia::query(now_ms);
+            if let Some(m) = models {
+                h.send(Msg::Models(m));
+            }
+            account
+        }
     }
 }
 
@@ -759,6 +662,14 @@ mod tests {
         p.succeeded(100);
         p.sooner(200);
         assert_eq!(p.next, 200);
+    }
+
+    #[test]
+    fn a_requested_wait_holds_against_everything() {
+        let mut p = Poll::default();
+        p.failed(0, &Status::Wait(120));
+        p.next = 1; // As a manual refresh or a new connection does.
+        assert_eq!(p.due(), 120 * SEC);
     }
 
     #[test]

@@ -26,12 +26,9 @@ pub struct Theme {
     warn: Rgba,
     bad: Rgba,
     pub accent: Rgba,
-    /// NVIDIA's green, for its own marks only, and a faint version for surfaces.
-    pub nvidia: Rgba,
-    pub nvidia_soft: Rgba,
     /// Text that needs attention. Darker than `warn`, which is made for areas.
     pub caution: Rgba,
-    /// The chosen half of a two-part control.
+    /// A control that is switched on.
     pub raised: Rgba,
     shadow: f32,
     light: f32,
@@ -59,10 +56,8 @@ impl Theme {
                 warn: rgba(0xFF9F0A, 1.0),
                 bad: rgba(0xFF453A, 1.0),
                 accent: rgba(0x0A84FF, 1.0),
-                nvidia: rgba(if high_contrast { 0xFFFFFF } else { 0x76B900 }, 1.0),
-                nvidia_soft: rgba(0x76B900, 0.30),
                 caution: rgba(0xFFB340, 1.0),
-                raised: rgba(0xFFFFFF, 0.20),
+                raised: rgba(0x0A84FF, 0.45),
                 shadow: 0.13,
                 light: 0.26 + 0.6 * k,
             }
@@ -84,10 +79,8 @@ impl Theme {
                 warn: rgba(0xFF9500, 1.0),
                 bad: rgba(0xFF3B30, 1.0),
                 accent: rgba(0x007AFF, 1.0),
-                nvidia: rgba(if high_contrast { 0 } else { 0x76B900 }, 1.0),
-                nvidia_soft: rgba(0x76B900, 0.28),
                 caution: rgba(0xA34700, 1.0),
-                raised: rgba(0xFFFFFF, 0.92),
+                raised: rgba(0x007AFF, 0.22),
                 shadow: 0.07,
                 light: 0.75,
             }
@@ -111,13 +104,13 @@ pub struct Icons {
     pub nvidia: Option<Pixels>,
 }
 
-/// What the card shows. Everything but `Main` opens with a click and closes again.
+/// What the card shows.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Page {
     #[default]
     Main,
     Details,
-    Nvidia,
+    /// From the menu only: the models NVIDIA hosts.
     Models(Browse),
 }
 
@@ -140,8 +133,6 @@ pub struct Browse {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     Back,
-    Nvidia,
-    Models,
     Search,
     Clear,
     Developer,
@@ -194,14 +185,18 @@ pub fn fill_key(provider: &str, l: &Limit) -> String {
 
 /// Every gauge the snapshot calls for, with its target fill.
 pub fn targets(s: &Snapshot, now: i64) -> BTreeMap<String, f32> {
-    [("Claude", &s.anthropic), ("ChatGPT", &s.openai)]
-        .into_iter()
-        .flat_map(|(n, p)| {
-            p.limits
-                .iter()
-                .map(move |l| (fill_key(n, l), l.remaining(now).unwrap_or(0.0) / 100.0))
-        })
-        .collect()
+    [
+        ("Claude", &s.anthropic),
+        ("ChatGPT", &s.openai),
+        ("NVIDIA", &s.nvidia),
+    ]
+    .into_iter()
+    .flat_map(|(n, p)| {
+        p.limits
+            .iter()
+            .map(move |l| (fill_key(n, l), l.remaining(now).unwrap_or(0.0) / 100.0))
+    })
+    .collect()
 }
 
 fn percent(l: Option<&Limit>, now: i64) -> String {
@@ -251,12 +246,6 @@ pub fn clock(ms: i64, now: i64) -> String {
     }
 }
 
-/// "28 Dec".
-pub fn day(ms: i64) -> String {
-    let t = local(ms);
-    short_date(&format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay))
-}
-
 pub fn tokens(n: u64) -> String {
     match n {
         0..1_000 => n.to_string(),
@@ -275,6 +264,9 @@ fn status_text(s: &Status) -> &'static str {
         Status::NotInstalled => "Not installed",
         Status::SignedOut => "Signed out",
         Status::NoLimits => "No plan limits",
+        Status::NoKey => "No API key",
+        Status::KeyRefused => "Key refused",
+        Status::Wait(_) => "Asked to wait",
     }
 }
 
@@ -291,7 +283,8 @@ struct Side<'a> {
     name: &'static str,
     tool: &'static str,
     p: &'a Provider,
-    agent: &'a Agent,
+    /// Its agent on this PC. NVIDIA has none.
+    agent: Option<&'a Agent>,
     icon: Option<&'a Pixels>,
 }
 
@@ -308,22 +301,29 @@ struct Figure {
 pub type Line = (String, String, String);
 
 impl<'a> View<'a> {
-    fn sides(&self) -> [Side<'a>; 2] {
+    fn sides(&self) -> [Side<'a>; 3] {
         let (s, i) = (self.snap, self.icons);
         [
             Side {
                 name: "Claude",
                 tool: "Claude Code",
                 p: &s.anthropic,
-                agent: &s.claude_code,
+                agent: Some(&s.claude_code),
                 icon: i.claude.as_ref(),
             },
             Side {
                 name: "ChatGPT",
                 tool: "Codex",
                 p: &s.openai,
-                agent: &s.codex,
+                agent: Some(&s.codex),
                 icon: i.openai.as_ref(),
+            },
+            Side {
+                name: "NVIDIA",
+                tool: "NVIDIA API",
+                p: &s.nvidia,
+                agent: None,
+                icon: i.nvidia.as_ref(),
             },
         ]
     }
@@ -352,10 +352,9 @@ impl<'a> View<'a> {
         c.card_edge(w, h, t.shadow, t.light, 1.0);
         match (page, size) {
             (Page::Details, _) => self.details(c, w),
-            (Page::Nvidia, _) => self.nvidia_page(c, w),
             (Page::Models(b), _) => self.models_page(c, w, h, b),
             (Page::Main, Size::Small) => self.small(c),
-            (Page::Main, Size::Medium) => self.medium(c, w),
+            (Page::Main, Size::Medium) => self.medium(c),
             (Page::Main, Size::Large) => self.large(c, w, h),
         }
     }
@@ -365,17 +364,18 @@ impl<'a> View<'a> {
         let lines = |n: usize| n as f32 * ROW;
         match (page, size) {
             (Page::Details, _) => {
-                let n: usize = self.sides().iter().map(|x| rows(x, self.now).len()).sum();
-                let n = n + self.nvidia_lines(true).len();
+                let n: usize = self
+                    .sides()
+                    .iter()
+                    .map(|x| rows(x, self.snap, self.now).len())
+                    .sum();
                 (WIDE, 12.0 + 3.0 * 26.0 + 2.0 * 14.0 + lines(n) + 12.0)
             }
-            (Page::Nvidia, _) => (WIDE, self.nvidia_height()),
             (Page::Models(_), _) => (WIDE, crate::panel::MODELS_HEIGHT),
             (Page::Main, Size::Small) => (180.0, 180.0),
             (Page::Main, Size::Medium) => (WIDE, 172.0),
             (Page::Main, Size::Large) => {
                 let n: usize = self.sides().iter().map(|s| self.lines(s).len()).sum();
-                let n = n + self.nvidia_lines(false).len();
                 (WIDE, 8.0 + 3.0 * SECTION + lines(n) + 24.0)
             }
         }
@@ -418,27 +418,6 @@ impl<'a> View<'a> {
         self.icon(c, side.name, side.icon, cx - i / 2.0, cy - i / 2.0, i);
     }
 
-    /// NVIDIA reports no allowance, so its ring is no gauge: 24 dots for the hours of today, from
-    /// midnight at the top, lit where requests were made.
-    fn hours(&self, c: &Canvas, cx: f32, cy: f32) {
-        let hours = self.snap.nvidia.hours;
-        for i in 0..24 {
-            let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
-            let on = hours >> i & 1 == 1;
-            let d = if on { 3.8 } else { 2.6 };
-            let ink = if on {
-                self.theme.nvidia
-            } else {
-                self.theme.track
-            };
-            let (x, y) = (cx + RING * sin, cy - RING * cos);
-            c.pill(x - d / 2.0, y - d / 2.0, d, d, ink);
-        }
-        let i = RING * 1.02;
-        let px = self.icons.nvidia.as_ref();
-        self.icon(c, "NVIDIA", px, cx - i / 2.0, cy - i / 2.0, i);
-    }
-
     /// Value and label share a baseline, the note goes below.
     fn figure(&self, c: &Canvas, f: &Figure, x: f32, y: f32, w: f32) {
         let t = &self.theme;
@@ -468,11 +447,18 @@ impl<'a> View<'a> {
         }
     }
 
-    fn no_figure(&self, s: &Status) -> Figure {
+    /// Without a percentage: the size of allowance `i` if that is known, else the reason.
+    fn other_figure(&self, s: &Side, i: usize) -> Figure {
+        let cap = s.p.caps.get(i);
         Figure {
             value: "—".into(),
-            label: String::new(),
-            note: status_text(s).into(),
+            label: cap.map(|c| c.label.clone()).unwrap_or_default(),
+            note: match cap {
+                Some(_) if s.p.status == Status::KeyRefused => status_text(&s.p.status).into(),
+                Some(c) if s.p.stale(c.at, self.now) => format!("As of {}", clock(c.at, self.now)),
+                Some(c) => format!("Max {}", grouped(c.max)),
+                None => status_text(&s.p.status).into(),
+            },
             ink: self.theme.second,
             note_ink: self.theme.third,
         }
@@ -487,83 +473,34 @@ impl<'a> View<'a> {
         let second = plain.next().map(|l| self.limit_figure(s, l, clock));
         // Plans with a single window leave room for what is known locally.
         let local = || {
-            (first.is_some() && s.agent.known).then(|| Figure {
-                value: tokens(s.agent.today.total()),
+            let agent = s.agent.filter(|a| first.is_some() && a.known)?;
+            Some(Figure {
+                value: tokens(agent.today.total()),
                 label: "Today".into(),
                 note: s.tool.into(),
                 ink: self.theme.text,
                 note_ink: self.theme.third,
             })
         };
+        if first.is_none() {
+            let more = (s.p.caps.len() > 1).then(|| self.other_figure(s, 1));
+            return [Some(self.other_figure(s, 0)), more];
+        }
         let second = second.or_else(local);
-        [first.or_else(|| Some(self.no_figure(&s.p.status))), second]
-    }
-
-    /// Short state of the NVIDIA models, and whether it needs attention.
-    pub fn nvidia_state(&self) -> (String, bool) {
-        let n = &self.snap.nvidia;
-        if n.status != Status::Ok {
-            return (nvidia_status(&n.status).into(), false);
-        }
-        let Some(m) = n.current() else {
-            return ("No requests yet".into(), false);
-        };
-        if let Some(t) = m.wait_until.filter(|t| *t > self.now) {
-            let left = countdown((t - self.now + 999) / 1000);
-            return (format!("Limited, {left}"), true);
-        }
-        match m.fault {
-            Some((_, f)) => (f.label().into(), true),
-            None if n.working > 1 => (format!("{} working", n.working), false),
-            None if n.working == 1 => ("Working".into(), false),
-            None => (format!("Used {}", clock(m.last, self.now)), false),
-        }
-    }
-
-    fn nvidia_figures(&self) -> [Option<Figure>; 2] {
-        let (n, t) = (&self.snap.nvidia, &self.theme);
-        if n.status != Status::Ok {
-            let note = nvidia_status(&n.status).into();
-            let none = self.no_figure(&n.status);
-            return [Some(Figure { note, ..none }), None];
-        }
-        let (state, attention) = self.nvidia_state();
-        let figure = |i: usize, label: &str| Figure {
-            value: tokens(n.spans[i].tokens.total()),
-            label: label.into(),
-            note: requests(n.spans[i].requests),
-            ink: t.text,
-            note_ink: t.third,
-        };
-        let mut today = figure(0, "Today");
-        if attention {
-            (today.note, today.note_ink) = (state, t.caution);
-        }
-        [Some(today), Some(figure(1, "7 days"))]
+        [first, second]
     }
 
     fn small(&self, c: &Canvas) {
-        let t = &self.theme;
-        let row = |i: usize| (35.0, 12.0 + 26.0 + i as f32 * 52.0);
         for (i, s) in self.sides().iter().enumerate() {
-            let ((cx, cy), l) = (row(i), tightest(s.p, self.now));
+            let (cx, cy) = (35.0, 38.0 + i as f32 * 52.0);
+            let l = tightest(s.p, self.now);
             self.ring(c, s, l, cx, cy);
             let f = match l {
                 Some(l) => self.limit_figure(s, l, false),
-                None => self.no_figure(&s.p.status),
+                None => self.other_figure(s, 0),
             };
             self.figure(c, &f, 66.0, cy + 1.0, 102.0);
         }
-        let (cx, cy) = row(2);
-        self.hours(c, cx, cy);
-        let mut f = self.nvidia_figures()[0].take().unwrap();
-        if self.snap.nvidia.status == Status::Ok {
-            let (state, attention) = self.nvidia_state();
-            f.note = state;
-            f.note_ink = if attention { t.caution } else { t.third };
-        }
-        self.figure(c, &f, 66.0, cy + 1.0, 102.0);
-        self.hit(0.0, cy - 26.0, 180.0, 56.0, Action::Nvidia);
     }
 
     /// A provider's row, the same in medium and large: ring, name, two figures.
@@ -601,35 +538,23 @@ impl<'a> View<'a> {
                 .iter()
                 .find(|l| !matches!(l.kind, Kind::Scoped(_)));
         self.ring(c, s, main, 37.0, cy);
-        let sub = s.agent.model.as_deref().or(s.p.plan.as_deref());
+        let model = s.agent.and_then(|a| a.model.as_deref());
+        let sub = model.or(s.p.plan.as_deref());
         let figures = self.side_figures(s, clock);
         self.row(
             c,
             cy + 1.0,
             s.name,
             sub.unwrap_or(""),
-            s.agent.working,
+            s.agent.map_or(0, |a| a.working),
             &figures,
         );
     }
 
-    fn nvidia_row(&self, c: &Canvas, cy: f32) {
-        let n = &self.snap.nvidia;
-        self.hours(c, 37.0, cy);
-        let sub = match n.current() {
-            Some(m) => crate::nvidia::short(&self.model_name(m)),
-            None => "OpenCode".into(),
-        };
-        let figures = self.nvidia_figures();
-        self.row(c, cy + 1.0, "NVIDIA", &sub, n.working, &figures);
-    }
-
-    fn medium(&self, c: &Canvas, w: f32) {
+    fn medium(&self, c: &Canvas) {
         for (i, s) in self.sides().iter().enumerate() {
             self.side_row(c, s, 37.0 + i as f32 * 49.0, false);
         }
-        self.nvidia_row(c, 135.0);
-        self.hit(0.0, 111.0, w, 61.0, Action::Nvidia);
     }
 
     /// One line. The label keeps its full width, then the note gets what the value leaves.
@@ -677,7 +602,14 @@ impl<'a> View<'a> {
             let sum = first + it.map(|(_, v)| v).sum::<f32>();
             Some(format!("{sum:.0}% of weekly"))
         };
-        let a = s.agent;
+        let Some(a) = s.agent else {
+            if s.p.limits.is_empty() {
+                v.push(unreported());
+            }
+            v.extend(s.p.extra.iter().cloned());
+            v.extend(models_line(self.snap));
+            return v;
+        };
         if a.known {
             let t = &a.today;
             let made = in_out(t);
@@ -712,27 +644,18 @@ impl<'a> View<'a> {
     fn large(&self, c: &Canvas, w: f32, h: f32) {
         let t = &self.theme;
         let mut y = 8.0;
-        for s in &self.sides() {
+        for (i, s) in self.sides().iter().enumerate() {
+            if i > 0 {
+                y += 8.0;
+                c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
+                y += 1.0;
+            }
             self.side_row(c, s, y + 27.0, true);
             y += SECTION - 9.0;
             for l in &self.lines(s) {
                 self.line(c, y, w, l);
                 y += ROW;
             }
-            y += 8.0;
-            c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
-            y += 1.0;
-        }
-        self.hit(0.0, y, w, h - y - 24.0, Action::Nvidia);
-        self.nvidia_row(c, y + 27.0);
-        y += SECTION - 9.0;
-        let lines = self.nvidia_lines(false);
-        for (i, l) in lines.iter().enumerate() {
-            self.line(c, y, w, l);
-            if i + 1 == lines.len() {
-                self.hit(0.0, y, w, ROW, Action::Models);
-            }
-            y += ROW;
         }
         c.text(
             &self.sync_text(),
@@ -751,12 +674,12 @@ impl<'a> View<'a> {
                 .map(|t| clock(t, self.now))
                 .unwrap_or_else(|| "never".into())
         };
-        let (a, b) = (one(&self.snap.anthropic), one(&self.snap.openai));
-        if a == b {
-            format!("Synced {a}")
-        } else {
-            format!("Claude synced {a} · ChatGPT {b}")
+        let at = self.sides().map(|s| (s.name, one(s.p)));
+        if at.iter().all(|x| x.1 == at[0].1) {
+            return format!("Synced {}", at[0].1);
         }
+        let each = at.map(|(name, at)| format!("{name} {at}"));
+        format!("Synced: {}", each.join(" · "))
     }
 
     fn details(&self, c: &Canvas, w: f32) {
@@ -775,32 +698,19 @@ impl<'a> View<'a> {
                 Align::Right,
             );
         };
-        for s in &self.sides() {
+        for (i, s) in self.sides().iter().enumerate() {
+            if i > 0 {
+                y += 8.0;
+                c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
+                y += 6.0;
+            }
             head(y, s.name, s.icon, s.p.plan.as_deref().unwrap_or(""));
             y += 26.0;
-            for l in &rows(s, self.now) {
+            for l in &rows(s, self.snap, self.now) {
                 self.line(c, y, w, l);
                 y += ROW;
             }
-            y += 8.0;
-            c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
-            y += 6.0;
         }
-        let top = y;
-        head(
-            y,
-            "NVIDIA",
-            self.icons.nvidia.as_ref(),
-            &self.nvidia_state().0,
-        );
-        y += 26.0;
-        let lines = self.nvidia_lines(true);
-        for l in &lines {
-            self.line(c, y, w, l);
-            y += ROW;
-        }
-        self.hit(0.0, top, w, y - top, Action::Nvidia);
-        self.hit(0.0, y - ROW, w, ROW + 10.0, Action::Models);
     }
 
     /// Make an area clickable. Later areas lie on top of earlier ones.
@@ -831,20 +741,35 @@ pub fn in_out(t: &Tokens) -> String {
     )
 }
 
-pub fn requests(n: u32) -> String {
-    match n {
-        1 => "1 request".into(),
-        n => format!("{n} requests"),
-    }
+/// "10,000", as the console writes it.
+fn grouped(n: u64) -> String {
+    let d = n.to_string();
+    let parts: Vec<&str> = d
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|p| std::str::from_utf8(p).unwrap_or_default())
+        .collect();
+    parts.join(",")
 }
 
-/// NVIDIA is read through OpenCode, so that is what can be missing.
-pub fn nvidia_status(s: &Status) -> &'static str {
-    match s {
-        Status::NotInstalled => "No OpenCode data",
-        Status::Failed(_) => "Unreadable",
-        s => status_text(s),
-    }
+fn unreported() -> Line {
+    let note = "Not reported by NVIDIA";
+    ("Used, remaining".into(), note.into(), "—".into())
+}
+
+/// How many hosted models there are, and how many of them NVIDIA says are running.
+fn models_line(s: &Snapshot) -> Option<Line> {
+    use crate::nvidia::State;
+    let of = |state| s.models.iter().filter(|m| m.state == Some(state)).count();
+    let (active, degraded, inactive) =
+        (of(State::Active), of(State::Degraded), of(State::Inactive));
+    let note = match active + degraded + inactive {
+        0 => "State not reported".into(),
+        _ => format!("{active} active, {degraded} degraded, {inactive} inactive"),
+    };
+    let n = s.models.len();
+    (n > 0).then(|| ("Models".into(), note, format!("{n} hosted")))
 }
 
 fn short_date(iso: &str) -> String {
@@ -865,7 +790,7 @@ fn short_date(iso: &str) -> String {
 }
 
 /// Details for one provider as (label, note, value).
-fn rows(s: &Side, now: i64) -> Vec<Line> {
+fn rows(s: &Side, snap: &Snapshot, now: i64) -> Vec<Line> {
     let mut v: Vec<Line> = vec![];
     for l in &s.p.limits {
         let note = match l.resets_at {
@@ -888,9 +813,33 @@ fn rows(s: &Side, now: i64) -> Vec<Line> {
             Status::Failed(why) => why.clone(),
             Status::NotInstalled => format!("{} was not found", s.tool),
             Status::SignedOut => format!("Sign in to {}", s.tool),
+            Status::NoKey => "Add it under Integration settings".into(),
+            Status::KeyRefused => "NVIDIA did not accept the API key".into(),
+            Status::Wait(s) => format!("Asked to wait {}", countdown(*s)),
+            Status::Ok if !s.p.caps.is_empty() => String::new(),
             other => status_text(other).into(),
         };
-        v.push(("Allowance".into(), why, "—".into()));
+        if !why.is_empty() {
+            v.push(("Allowance".into(), why, "—".into()));
+        }
+    }
+    for c in &s.p.caps {
+        let note = match s.p.stale(c.at, now) {
+            true => format!("As of {}", clock(c.at, now)),
+            false => "Requests, published by NVIDIA".into(),
+        };
+        v.push((
+            format!("{} limit", c.label),
+            note,
+            format!("Up to {}", grouped(c.max)),
+        ));
+    }
+    if s.p.limits.is_empty() && !s.p.caps.is_empty() {
+        v.push(unreported());
+    }
+    v.extend(s.p.extra.iter().cloned());
+    if s.agent.is_none() {
+        v.extend(models_line(snap));
     }
     let weekly =
         s.p.limits
@@ -903,9 +852,10 @@ fn rows(s: &Side, now: i64) -> Vec<Line> {
             format!("{pct:.0}%"),
         ));
     }
-    let a = s.agent;
+    let none = Agent::default();
+    let a = s.agent.unwrap_or(&none);
     let split = |t: &Tokens| format!("{} · Cached {}", in_out(t), tokens(t.cache_read));
-    if s.agent.known {
+    if a.known {
         v.push((
             format!("{} today", s.tool),
             split(&a.today),
@@ -951,19 +901,12 @@ fn rows(s: &Side, now: i64) -> Vec<Line> {
     if let Status::Failed(why) = &s.p.status {
         v.push(("Last attempt".into(), why.clone(), "Failed".into()));
     }
-    let source =
-        s.p.limits
-            .iter()
-            .max_by_key(|l| l.at)
-            .map(|l| l.source.label())
-            .unwrap_or_default();
-    let at =
-        s.p.limits
-            .iter()
-            .map(|l| l.at)
-            .max()
-            .map(|t| clock(t, now))
-            .unwrap_or_else(|| "Never".into());
+    let limit = s.p.limits.iter().max_by_key(|l| l.at);
+    let (source, at) = match (limit, s.p.caps.first()) {
+        (Some(l), _) => (l.source.label(), clock(l.at, now)),
+        (_, Some(c)) => ("NVIDIA account and console", clock(c.at, now)),
+        _ => ("", "Never".into()),
+    };
     v.push(("Updated".into(), source.into(), at));
     v
 }
@@ -988,7 +931,9 @@ pub fn summary(s: &Snapshot, now: i64) -> String {
             .first()
             .filter(|l| p.freshness(l, now) == Freshness::Stale)
             .map(|l| format!(" as of {}", clock(l.at, now)));
-        if limits.is_empty() {
+        if limits.is_empty() && p.status == Status::Ok && !p.caps.is_empty() {
+            format!("{name}: use not reported")
+        } else if limits.is_empty() {
             format!("{name}: {}", status_text(&p.status))
         } else {
             format!(
@@ -998,22 +943,23 @@ pub fn summary(s: &Snapshot, now: i64) -> String {
             )
         }
     };
-    let n = &s.nvidia;
-    let nvidia = match &n.status {
-        Status::Ok => format!("{} tokens today", tokens(n.spans[0].tokens.total())),
-        s => nvidia_status(s).into(),
-    };
     // Windows cuts a tray text at 127 characters.
     format!(
-        "{}\n{}\nNVIDIA: {nvidia}",
+        "{}\n{}\n{}",
         one("Claude", &s.anthropic),
-        one("ChatGPT", &s.openai)
+        one("ChatGPT", &s.openai),
+        one("NVIDIA", &s.nvidia)
     )
 }
 
 /// Unix ms at which some displayed text next changes by itself.
 pub fn next_change(s: &Snapshot, now: i64) -> Option<i64> {
-    [&s.anthropic, &s.openai]
+    let caps = [&s.anthropic, &s.openai, &s.nvidia]
+        .into_iter()
+        .flat_map(|p| &p.caps)
+        .map(|c| c.at + STALE_MS + 1)
+        .filter(|t| *t > now);
+    [&s.anthropic, &s.openai, &s.nvidia]
         .iter()
         .flat_map(|p| &p.limits)
         .flat_map(|l| {
@@ -1027,17 +973,7 @@ pub fn next_change(s: &Snapshot, now: i64) -> Option<i64> {
             [stale, tick.map(|t| t.min(l.resets_at.unwrap() * 1000))]
         })
         .flatten()
-        .chain(
-            // How long NVIDIA asked to wait, shown in minutes.
-            s.nvidia
-                .models
-                .iter()
-                .filter_map(|m| m.wait_until.filter(|t| *t > now))
-                .map(|t| {
-                    let minutes = (t - now + 999) / 60_000;
-                    (t + 1000 - minutes * 60_000).clamp(now + 1, t)
-                }),
-        )
+        .chain(caps)
         .min()
 }
 

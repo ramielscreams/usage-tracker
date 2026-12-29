@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Fault, Freshness, Host, Kind, Limit, ModelUse, Nvidia, Provider, Source};
+use crate::model::{Freshness, Kind, Limit, Provider, Source};
 use crate::settings::Alerted;
 
 const LEVELS: [u8; 3] = [100, 90, 75];
@@ -11,49 +11,6 @@ const LEVELS: [u8; 3] = [100, 90, 75];
 pub struct Alert {
     pub title: String,
     pub text: String,
-}
-
-/// NVIDIA reports no percentages, so only refusals are worth a word: once per model, reason and hour.
-pub fn check_nvidia(
-    n: &Nvidia,
-    name: impl Fn(&ModelUse) -> String,
-    seen: &mut BTreeMap<String, Alerted>,
-    now: i64,
-) -> Vec<Alert> {
-    const FRESH: i64 = 2 * 60_000;
-    seen.retain(|k, a| !k.starts_with("NVIDIA/") || a.resets_at * 1000 > now);
-    let mut out = vec![];
-    for m in n.models.iter().filter(|m| m.host == Host::Nvidia) {
-        let Some((_, fault)) = m
-            .fault
-            .filter(|(at, f)| now - at < FRESH && *f != Fault::Other)
-        else {
-            continue;
-        };
-        let key = format!("NVIDIA/{}/{}", m.id, fault.label());
-        let next = Alerted {
-            resets_at: now / 1000 + 3600,
-            level: 1,
-        };
-        if seen.insert(key.clone(), next).is_some_and(|old| {
-            seen.insert(key, old);
-            true
-        }) {
-            continue;
-        }
-        let text = match m.wait_until.filter(|t| *t > now) {
-            Some(t) => format!(
-                "NVIDIA asked to wait {}.",
-                crate::time::countdown((t - now) / 1000)
-            ),
-            None => "The last request through OpenCode was refused.".into(),
-        };
-        out.push(Alert {
-            title: format!("{}: {}", name(m), fault.label().to_lowercase()),
-            text,
-        });
-    }
-    out
 }
 
 /// Updates `seen` and returns what to show. `seen` advances even while notifications are off, so
@@ -190,34 +147,5 @@ mod tests {
         q.limits[0].resets_at = None;
         assert_eq!(check("X", &q, &mut s, 1).len(), 1);
         assert!(check("X", &q, &mut s, 2).is_empty());
-    }
-
-    #[test]
-    fn an_nvidia_refusal_is_told_once_an_hour() {
-        let now = 1_800_000_000_000;
-        let model = |fault, at| ModelUse {
-            id: "nvidia/x".into(),
-            fault: Some((at, fault)),
-            wait_until: Some(now + 120_000),
-            ..Default::default()
-        };
-        let n = |m| Nvidia {
-            models: vec![m],
-            ..Default::default()
-        };
-        let mut seen = BTreeMap::new();
-        let mut told = |n: &Nvidia, now| check_nvidia(n, |m| m.id.clone(), &mut seen, now);
-        let limited = n(model(Fault::RateLimited, now - 1000));
-        let first = told(&limited, now);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].title, "nvidia/x: rate limited");
-        assert_eq!(first[0].text, "NVIDIA asked to wait 2m.");
-        assert!(told(&limited, now + 5000).is_empty());
-        assert_eq!(told(&n(model(Fault::Quota, now)), now + 5000).len(), 1);
-        // Old ones, as after a restart, and plain errors are not worth a word.
-        assert!(told(&n(model(Fault::Refused, now - 600_000)), now).is_empty());
-        assert!(told(&n(model(Fault::Other, now)), now).is_empty());
-        let later = now + 3_700_000;
-        assert_eq!(told(&n(model(Fault::RateLimited, later)), later).len(), 1);
     }
 }

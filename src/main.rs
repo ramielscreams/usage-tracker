@@ -10,11 +10,11 @@ mod gfx;
 mod icons;
 mod integration;
 mod model;
+mod net;
 mod nvidia;
-mod opencode;
 mod panel;
+mod secret;
 mod settings;
-mod sqlite;
 mod startup;
 mod tail;
 mod time;
@@ -84,6 +84,7 @@ fn main() {
             // Used by the uninstaller, which stops if the user's status line could not be restored.
             let restored = integration::uninstall().is_ok();
             let _ = startup::set(false);
+            let _ = secret::forget();
             std::process::exit(!restored as i32);
         }
         _ => {}

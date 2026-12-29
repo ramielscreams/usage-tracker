@@ -1,8 +1,8 @@
 [package]
 name = "usage-widget"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
-description = "Desktop widget for Claude and ChatGPT allowances and NVIDIA model usage"
+description = "Desktop widget for Claude, ChatGPT and NVIDIA allowances"
 license = "MIT"
 repository = "https://github.com/ramielscreams/usage-tracker"
 publish = false
@@ -30,8 +30,10 @@ features = [
   "Win32_Graphics_Imaging",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinHttp",
   "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx",
   "Win32_System_Com",
   "Win32_System_DataExchange",
