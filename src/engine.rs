@@ -1,7 +1,7 @@
 //! Background worker: owns the adapters, decides when to ask providers, publishes snapshots.
 //! It sleeps in one wait call and wakes only for file changes, messages or a due refresh.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 
+use crate::choice::{Effective, Model, Pick, Saved, State};
 use crate::model::*;
 use crate::time::{day_start, now_ms};
 use crate::watch::{Changes, Watcher};
@@ -29,6 +30,8 @@ const IDLE_REFRESH: i64 = 15 * MIN;
 const ACTIVE_REFRESH: i64 = 3 * MIN;
 /// A manual refresh sooner than this after a successful one is ignored, to respect provider limits.
 const MANUAL_GAP: i64 = 10 * SEC;
+/// Ask Claude Code what it makes of a change once choosing has paused for this long.
+const VERIFY_AFTER: i64 = 600;
 
 pub enum Msg {
     Refresh,
@@ -41,8 +44,33 @@ pub enum Msg {
         claude: bool,
         openai: bool,
     },
-    Done(Which, Box<Result<Provider, Status>>),
+    Done(Box<Answer>),
+    /// The details with the model controls opened or closed.
+    Details(bool),
+    Choose(Which, Pick),
+    Configured(Box<Configured>),
     Quit,
+}
+
+/// One account read, with what the tool said about models on the way.
+pub struct Answer {
+    which: Which,
+    started: i64,
+    fresh: bool,
+    usage: Result<Provider, Status>,
+    models: Vec<Model>,
+    claude: Option<Effective>,
+    codex: Option<codex::Config>,
+    /// `config.toml` before the read.
+    file: Option<(u64, i64)>,
+}
+
+pub struct Configured {
+    config: Option<codex::Config>,
+    error: Option<String>,
+    /// What was to be written, if anything.
+    wrote: Option<Saved>,
+    file: Option<(u64, i64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -139,6 +167,7 @@ pub fn start(
     initial: Snapshot,
     claude_on: bool,
     openai_on: bool,
+    codex_efforts: BTreeMap<String, String>,
     notify: impl Fn() + Send + 'static,
 ) -> Handle {
     let (tx, rx) = channel();
@@ -159,7 +188,6 @@ pub fn start(
                 rx,
                 snap: initial.clone(),
                 claude: claude::Local::default(),
-                codex: codex::Local::default(),
                 claude_poll: Poll {
                     enabled: claude_on,
                     ..Default::default()
@@ -172,6 +200,20 @@ pub fn start(
                 followed: HashMap::new(),
                 next_follow: 0,
                 paused: false,
+                config_watchers: [None, None],
+                config_at: None,
+                verify: false,
+                claude_written: 0,
+                codex: codex::Local::default(),
+                codex_job: false,
+                codex_want: None,
+                codex_reread: false,
+                codex_written: 0,
+                codex_file: None,
+                codex_known: Saved {
+                    efforts: codex_efforts,
+                    ..Default::default()
+                },
                 notify: Box::new(notify),
             }
             .run()
@@ -194,6 +236,21 @@ struct Engine {
     followed: HashMap<PathBuf, (u64, i64)>,
     next_follow: i64,
     paused: bool,
+    /// The folders with Claude Code's and Codex's settings, while the model controls are open.
+    config_watchers: [Option<Watcher>; 2],
+    config_at: Option<i64>,
+    /// The next Claude read must ask Claude Code itself.
+    verify: bool,
+    claude_written: i64,
+    codex_job: bool,
+    /// The newest choice not yet handed to Codex.
+    codex_want: Option<Saved>,
+    codex_reread: bool,
+    codex_written: i64,
+    /// Length and time of `config.toml` when last read.
+    codex_file: Option<(u64, i64)>,
+    /// Codex's settings as last confirmed, with the remembered effort of every model.
+    codex_known: Saved,
     notify: Box<dyn Fn() + Send>,
 }
 
@@ -202,6 +259,7 @@ impl Engine {
         let mut day = day_start(now_ms());
         self.open_watchers();
         self.scan(day);
+        self.read_claude_choice(now_ms());
         self.publish();
         let mut changed: HashSet<PathBuf> = HashSet::new();
         let (mut flush_at, mut dirty) = (None::<i64>, false);
@@ -217,6 +275,11 @@ impl Engine {
             if flush_at.is_some_and(|t| now >= t) {
                 flush_at = None;
                 self.read_files(&mut changed, now);
+                dirty = true;
+            }
+            if self.config_at.is_some_and(|t| now >= t) {
+                self.config_at = None;
+                self.read_choices(now);
                 dirty = true;
             }
             if self.next_follow().is_some_and(|t| now >= t) {
@@ -240,6 +303,7 @@ impl Engine {
             let mut wake = midnight;
             for t in [
                 flush_at,
+                self.config_at,
                 self.next_poll(),
                 self.next_follow(),
                 self.codex.next_timeout(now),
@@ -263,6 +327,15 @@ impl Engine {
                     .iter()
                     .map(|i| self.watchers[*i].as_ref().unwrap().event),
             );
+            let config = handles.len();
+            let config_slots: Vec<usize> = (0..2)
+                .filter(|i| self.config_watchers[*i].is_some())
+                .collect();
+            handles.extend(
+                config_slots
+                    .iter()
+                    .map(|i| self.config_watchers[*i].as_ref().unwrap().event),
+            );
             let ms = (wake - now_ms()).clamp(0, 3_600_000) as u32;
             let r = unsafe { WaitForMultipleObjects(&handles, false, ms) };
             let index = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
@@ -273,6 +346,23 @@ impl Engine {
                         Ok(m) => dirty |= self.message(m),
                         Err(TryRecvError::Empty) => break,
                     }
+                }
+            } else if let Some(&slot) = config_slots.get(index.wrapping_sub(config)) {
+                // These folders hold much else that changes while the tools work.
+                let hit = match self.config_watchers[slot].as_mut().unwrap().take() {
+                    Changes::Files(f) => f.iter().any(|p| {
+                        ["settings.json", "config.toml"]
+                            .iter()
+                            .any(|n| p.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n)))
+                    }),
+                    Changes::Overflow => true,
+                    Changes::Lost => {
+                        self.config_watchers[slot] = None;
+                        true
+                    }
+                };
+                if hit {
+                    self.config_at.get_or_insert(now_ms() + COALESCE_MS);
                 }
             } else if let Some(&slot) = slots.get(index.wrapping_sub(1)) {
                 match self.watchers[slot].as_mut().unwrap().take() {
@@ -417,21 +507,271 @@ impl Engine {
                 }
                 true
             }
-            Msg::Done(which, result) => {
-                self.finished(which, *result, now);
+            Msg::Done(a) => {
+                self.finished(*a, now);
+                true
+            }
+            Msg::Details(open) => {
+                self.config_watchers = if open {
+                    [claude::config_dir(), codex::home_dir()].map(|d| Watcher::new(&d, false))
+                } else {
+                    for c in [&mut self.snap.claude_choice, &mut self.snap.codex_choice] {
+                        if c.state == State::Saved || c.saved.is_some() && c.failed() {
+                            c.state = State::Ready;
+                        }
+                        c.undo = c.undo.take().filter(|_| c.state == State::Pending);
+                    }
+                    [None, None]
+                };
+                if open {
+                    self.read_choices(now);
+                }
+                true
+            }
+            Msg::Choose(Which::Claude, pick) => self.choose_claude(&pick, now),
+            Msg::Choose(Which::Codex, pick) => self.choose_codex(&pick),
+            Msg::Configured(c) => {
+                self.configured(*c, now);
                 true
             }
             Msg::Quit => false,
         }
     }
 
-    fn finished(&mut self, which: Which, result: Result<Provider, Status>, now: i64) {
+    // Models and efforts ------------------------------------------------------------------------
+
+    fn read_choices(&mut self, now: i64) {
+        self.read_claude_choice(now);
+        let unknown = self.snap.codex_choice.saved.is_none();
+        if self.codex_poll.enabled && (unknown || length(&codex_file()) != self.codex_file) {
+            self.configure_codex();
+        }
+    }
+
+    fn read_claude_choice(&mut self, now: i64) {
+        let c = &mut self.snap.claude_choice;
+        match claude::saved() {
+            Ok(s) => {
+                if c.read(s) {
+                    self.verify_claude(now);
+                }
+            }
+            Err(e) => {
+                c.saved = None;
+                c.undo = None;
+                c.state = State::Failed(e);
+            }
+        }
+    }
+
+    fn verify_claude(&mut self, now: i64) {
+        self.verify = true;
+        // After failures the next regular read does it.
+        self.claude_poll.sooner(now + VERIFY_AFTER);
+    }
+
+    fn choose_claude(&mut self, pick: &Pick, now: i64) -> bool {
+        self.read_claude_choice(now); // Another program may have changed it a moment ago.
+        let c = &mut self.snap.claude_choice;
+        let (Some(old), Some(new)) = (c.saved.clone(), c.after(pick)) else {
+            return false;
+        };
+        match claude::save(&old, &new) {
+            Ok(now_saved) => {
+                c.state = match claude::overriding_variable() {
+                    _ if now_saved != new => State::Failed("The settings did not take it".into()),
+                    Some(v) => State::Overridden(v.into()),
+                    None => State::Saved,
+                };
+                c.saved = Some(now_saved);
+                c.undo = Some(old);
+                c.effective = None;
+                self.claude_written = now;
+                // From the last of several quick choices.
+                if self.claude_poll.fails == 0 {
+                    self.claude_poll.next = now + VERIFY_AFTER;
+                }
+                self.verify = true;
+            }
+            Err(e) => {
+                c.saved = claude::saved().ok();
+                c.undo = None;
+                c.state = State::Failed(e);
+            }
+        }
+        true
+    }
+
+    /// Shown at once as pending. Of several quick choices only the newest is written.
+    fn choose_codex(&mut self, pick: &Pick) -> bool {
+        let c = &mut self.snap.codex_choice;
+        let Some(new) = c.after(pick) else {
+            return false;
+        };
+        if c.state != State::Pending {
+            c.undo = c.saved.clone();
+        }
+        c.saved = Some(new.clone());
+        c.state = State::Pending;
+        self.codex_want = Some(new);
+        self.configure_codex();
+        true
+    }
+
+    /// Run Codex once to write the newest choice, if there is one, and to read its settings.
+    fn configure_codex(&mut self) {
+        if self.codex_job {
+            self.codex_reread = true;
+            return;
+        }
+        self.codex_reread = false;
+        let want = self.codex_want.take();
+        // The effort belongs to the model being used, chosen or default.
+        let set = want.clone().map(|s| {
+            let effort = self.codex_key(&s.model).and_then(|k| s.efforts.get(&k));
+            (s.model.clone(), effort.cloned())
+        });
+        let h = self.h.clone();
+        self.codex_job = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || {
+                let before = length(&codex_file());
+                let (config, error) = match codex::find_exe() {
+                    Some(exe) => codex::configure(&exe, &work_dir(), set),
+                    None => (None, Some("Codex was not found".into())),
+                };
+                let file = if want.is_some() {
+                    length(&codex_file())
+                } else {
+                    before
+                };
+                h.send(Msg::Configured(Box::new(Configured {
+                    config,
+                    error,
+                    wrote: want,
+                    file,
+                })));
+            })
+            .is_ok();
+        if !self.codex_job {
+            self.snap.codex_choice.state = State::Failed("Codex could not be started".into());
+        }
+    }
+
+    fn configured(&mut self, r: Configured, now: i64) {
+        self.codex_job = false;
+        self.codex_file = r.file;
+        if r.wrote.is_some() {
+            self.codex_written = now;
+        }
+        if self.codex_want.is_some() {
+            return self.configure_codex(); // Superseded while it was being written.
+        }
+        if let Some(config) = r.config {
+            self.take_codex_config(config, r.error, r.wrote);
+        } else {
+            let c = &mut self.snap.codex_choice;
+            c.saved = c.saved.take().map(|_| self.codex_known.clone());
+            c.undo = None;
+            c.state = State::Failed(r.error.unwrap_or_default());
+            self.codex_file = None; // Read again when the details open next.
+        }
+        if self.codex_reread {
+            self.configure_codex();
+        }
+    }
+
+    fn codex_key(&self, model: &Option<String>) -> Option<String> {
+        let default = || {
+            let models = &self.snap.codex_choice.models;
+            models.iter().find(|m| m.default).map(|m| m.key.clone())
+        };
+        model.clone().or_else(default)
+    }
+
+    fn take_codex_config(
+        &mut self,
+        config: codex::Config,
+        error: Option<String>,
+        wrote: Option<Saved>,
+    ) {
+        // What was just written also carries what is remembered for the other models.
+        let mut saved = wrote.clone().unwrap_or_else(|| self.codex_known.clone());
+        saved.model = config.model.clone();
+        if let Some(key) = self.codex_key(&config.model) {
+            match config.effort {
+                Some(e) => drop(saved.efforts.insert(key, e)),
+                None => drop(saved.efforts.remove(&key)),
+            }
+        }
+        self.codex_known = saved.clone();
+        let effective = Effective {
+            model: self.codex_key(&config.effective.model),
+            ..config.effective
+        };
+        let c = &mut self.snap.codex_choice;
+        if let Some(e) = error {
+            (c.saved, c.undo, c.state) = (Some(saved), None, State::Failed(e));
+            return;
+        }
+        match wrote {
+            None => drop(c.read(saved)),
+            Some(want) => {
+                c.state = if saved == want {
+                    State::Saved
+                } else {
+                    State::Failed("Codex kept another value".into())
+                };
+                c.saved = Some(saved);
+            }
+        }
+        if !c.failed() {
+            c.judge(effective);
+        }
+    }
+
+    /// The part of an account read that concerns models.
+    fn take_models(&mut self, a: &mut Answer, now: i64) {
+        let models = std::mem::take(&mut a.models);
+        let c = match a.which {
+            Which::Claude => &mut self.snap.claude_choice,
+            Which::Codex => &mut self.snap.codex_choice,
+        };
+        if !models.is_empty() {
+            c.models = models;
+        }
+        if a.which == Which::Claude {
+            // The first figures can come from a record. The models only come from Claude Code.
+            self.verify |= !a.fresh && a.usage.is_ok() && c.models.is_empty();
+            self.read_claude_choice(now);
+            let c = &mut self.snap.claude_choice;
+            // An answer from before the last change says nothing about it.
+            if let Some(e) = a.claude.take().filter(|_| a.started >= self.claude_written)
+                && !c.failed()
+            {
+                c.judge(e);
+                if let Some(v) = claude::overriding_variable() {
+                    c.state = State::Overridden(v.into());
+                }
+            }
+        } else if let Some(config) = a.codex.take().filter(|_| {
+            !self.codex_job && self.codex_want.is_none() && a.started >= self.codex_written
+        }) {
+            self.codex_file = a.file;
+            self.take_codex_config(config, None, None);
+        }
+    }
+
+    fn finished(&mut self, mut a: Answer, now: i64) {
         self.reopen();
+        self.take_models(&mut a, now);
+        let (which, result) = (a.which, a.usage);
         let (poll, cur) = match which {
             Which::Claude => (&mut self.claude_poll, &mut self.snap.anthropic),
             Which::Codex => (&mut self.codex_poll, &mut self.snap.openai),
         };
         poll.running = false;
+        let verify = which == Which::Claude && self.verify;
         if !poll.enabled {
             return; // Turned off while the read was under way.
         }
@@ -461,6 +801,9 @@ impl Engine {
                 cur.unverified_since.get_or_insert(now);
                 cur.status = s;
             }
+        }
+        if verify {
+            poll.sooner(now + VERIFY_AFTER); // Changed again during this read.
         }
     }
 
@@ -494,11 +837,11 @@ impl Engine {
             p.running = true;
             p.reads += 1;
             let (h, last) = (self.h.clone(), provider.synced_at.unwrap_or(0));
+            let fresh = which == Which::Claude && std::mem::take(&mut self.verify);
             let spawned = std::thread::Builder::new()
                 .stack_size(256 << 10)
                 .spawn(move || {
-                    let r = read_account(which, last);
-                    h.send(Msg::Done(which, Box::new(r)));
+                    h.send(Msg::Done(Box::new(read_account(which, last, fresh, now))));
                 });
             if spawned.is_err() {
                 p.running = false;
@@ -535,27 +878,50 @@ impl Engine {
     }
 }
 
-fn read_account(which: Which, last: i64) -> Result<Provider, Status> {
+fn work_dir() -> PathBuf {
     let cwd = crate::settings::data_dir();
     let _ = std::fs::create_dir_all(&cwd);
-    match which {
+    cwd
+}
+
+/// `fresh`: ask Claude Code itself, even if its record of the last answer would do.
+fn read_account(which: Which, last: i64, fresh: bool, started: i64) -> Answer {
+    let (cwd, mut c, mut x) = (
+        work_dir(),
+        claude::Models::default(),
+        codex::Models::default(),
+    );
+    let file = length(&codex_file());
+    let usage = match which {
         Which::Claude => {
             // Another Claude Code process may have asked moments ago; its answer is as good.
-            if let Some(p) = claude::cached(last.max(now_ms() - MIN)) {
-                return Ok(p);
+            let recent = claude::cached(last.max(now_ms() - MIN)).filter(|_| !fresh);
+            match (recent, claude::find_exe()) {
+                (Some(p), _) => Ok(p),
+                (_, Some(exe)) => claude::query(&exe, &cwd, &mut c, now_ms),
+                _ => Err(Status::NotInstalled),
             }
-            claude::query(
-                &claude::find_exe().ok_or(Status::NotInstalled)?,
-                &cwd,
-                now_ms,
-            )
         }
-        Which::Codex => codex::query(
-            &codex::find_exe().ok_or(Status::NotInstalled)?,
-            &cwd,
-            now_ms,
-        ),
+        Which::Codex => match codex::find_exe() {
+            Some(exe) => codex::query(&exe, &cwd, &mut x, now_ms),
+            None => Err(Status::NotInstalled),
+        },
+    };
+    c.models.append(&mut x.models);
+    Answer {
+        which,
+        started,
+        fresh,
+        usage,
+        models: c.models,
+        claude: c.effective,
+        codex: x.config,
+        file,
     }
+}
+
+fn codex_file() -> PathBuf {
+    codex::home_dir().join("config.toml")
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ pub const fn rgba(hex: u32, a: f32) -> Rgba {
 }
 
 /// Factories and the font: shared by the window and by off-screen rendering.
+#[derive(Clone)]
 pub struct Kit {
     pub d2d: ID2D1Factory,
     dwrite: IDWriteFactory5,
@@ -272,6 +273,38 @@ impl<'a> Canvas<'a> {
         };
     }
 
+    /// A rectangle with evenly rounded corners, filled or as an outline of width `line`.
+    pub fn round(&self, r: D2D_RECT_F, radius: f32, c: Rgba, line: Option<f32>) {
+        let i = line.unwrap_or(0.0) / 2.0;
+        let shape = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.left + i,
+                top: r.top + i,
+                right: r.right - i,
+                bottom: r.bottom - i,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            match line {
+                Some(w) => self.dc.DrawRoundedRectangle(&shape, self.paint(c), w, None),
+                None => self.dc.FillRoundedRectangle(&shape, self.paint(c)),
+            }
+        }
+    }
+
+    /// Connected line segments with round ends.
+    pub fn lines(&self, points: &[(f32, f32)], width: f32, c: Rgba) {
+        for p in points.windows(2) {
+            let [a, b] = [p[0], p[1]].map(|(x, y)| Vector2 { x, y });
+            unsafe { self.dc.DrawLine(a, b, self.paint(c), width, None) };
+        }
+        for &(x, y) in points {
+            self.pill(x - width / 2.0, y - width / 2.0, width, width, c);
+        }
+    }
+
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, c: Rgba) {
         unsafe {
             self.dc.FillRectangle(
@@ -341,14 +374,15 @@ impl<'a> Canvas<'a> {
     }
 
     /// Soft ambient shadow outside the card and a light edge inside it.
-    pub fn card_edge(&self, w: f32, h: f32, shadow: f32, light: f32, line: f32) {
+    pub fn card_edge(&self, w: f32, h: f32, radius: f32, shadow: f32, light: f32) {
+        let line = 1.0;
         const STEPS: i32 = 11;
         for i in 0..STEPS {
             let d = i as f32 + 0.5;
             let falloff = 1.0 - d / STEPS as f32;
             if let Ok(g) = self
                 .kit
-                .card(-d, -d + 1.0, w + 2.0 * d, h + 2.0 * d - 1.0, RADIUS + d)
+                .card(-d, -d + 1.0, w + 2.0 * d, h + 2.0 * d - 1.0, radius + d)
             {
                 unsafe {
                     self.dc.DrawGeometry(
@@ -391,7 +425,7 @@ impl<'a> Canvas<'a> {
                 )?;
                 let i = line / 2.0;
                 self.dc.DrawGeometry(
-                    &self.kit.card(i, i, w - line, h - line, RADIUS - i)?,
+                    &self.kit.card(i, i, w - line, h - line, radius - i)?,
                     &b,
                     line,
                     None,
@@ -582,14 +616,19 @@ pub struct Surface {
 
 impl Surface {
     pub fn new() -> Result<Self> {
+        Ok(Self::with(Kit::new()?))
+    }
+
+    /// For another window, with the factories and the font of the first.
+    pub fn with(kit: Kit) -> Self {
         let dc = unsafe { CreateCompatibleDC(None) };
-        Ok(Self {
-            kit: Kit::new()?,
+        Self {
+            kit,
             dc,
             empty: unsafe { GetCurrentObject(dc, OBJ_BITMAP) },
             bitmap: None,
             target: None,
-        })
+        }
     }
 
     /// Bytes stay allocated between frames only while a transition runs; see `release`.

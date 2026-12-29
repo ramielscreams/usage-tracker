@@ -7,15 +7,17 @@
 //! Credentials are never opened. Claude Code signs in with its own.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::child::JsonChild;
+use crate::choice::{Effective, Effort, Model, Saved};
+use crate::integration::{Lock, read_settings, settings_path, write_settings};
 use crate::model::*;
 use crate::tail::{Tailer, contains, is_log, recent_logs};
 use crate::time::parse_iso;
@@ -38,7 +40,14 @@ pub fn find_exe() -> Option<PathBuf> {
 /// Outcome of one account read.
 pub type Read = Result<Provider, Status>;
 
-pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Read {
+/// What Claude Code says about models along with an account read, even if that fails.
+#[derive(Default)]
+pub struct Models {
+    pub models: Vec<Model>,
+    pub effective: Option<Effective>,
+}
+
+pub fn query(exe: &Path, cwd: &Path, found: &mut Models, now: impl Fn() -> i64) -> Read {
     let args = [
         "-p",
         "--input-format",
@@ -58,6 +67,7 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Read {
         .map_err(|_| fail("Claude Code did not start"))?;
     let ask = |id: &str, request: Value| json!({"type": "control_request", "request_id": id, "request": request});
     c.send(&ask("init", json!({"subtype": "initialize"})));
+    c.send(&ask("settings", json!({"subtype": "get_settings"})));
     // skip_behaviors: leaves out the habit report, which would scan local transcripts.
     c.send(&ask(
         "usage",
@@ -69,10 +79,14 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Read {
         match r["request_id"].as_str() {
             Some("init") => {
                 let i = &r["response"];
+                found.models = parse_models(&i["models"]);
                 account = account_key(
                     i["stored_login_organization_uuid"].as_str(),
                     i["account"]["email"].as_str(),
                 );
+            }
+            Some("settings") if r["subtype"] == "success" => {
+                found.effective = parse_effective(&r["response"]);
             }
             Some("usage") if r["subtype"] == "success" => {
                 let mut p = parse_usage(&r["response"], now(), Source::ClaudeQuery)?;
@@ -215,6 +229,158 @@ pub fn parse_usage(v: &Value, at: i64, source: Source) -> Read {
         });
     }
     Ok(p)
+}
+
+fn parse_models(v: &Value) -> Vec<Model> {
+    let model = |m: &Value| {
+        let value = m["value"].as_str()?;
+        // The entry that stands for having chosen nothing.
+        let default = value == "default";
+        let about = m["description"].as_str().unwrap_or("");
+        let levels = m["supportedEffortLevels"].as_array();
+        Some(Model {
+            value: (!default).then(|| value.into()),
+            key: m["resolvedModel"].as_str().unwrap_or(value).into(),
+            name: m["displayName"].as_str().unwrap_or(value).into(),
+            about: about.into(),
+            efforts: (levels.into_iter().flatten())
+                .filter_map(|e| e.as_str().map(effort))
+                .collect(),
+            default_effort: None,
+            default,
+        })
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(model)
+        .collect()
+}
+
+/// Claude Code names its levels but does not describe them.
+fn effort(id: &str) -> Effort {
+    let about = match id {
+        "low" => "Quickest answers, lightest reasoning",
+        "medium" => "Balances speed and depth",
+        "high" => "Deeper reasoning for complex work",
+        "xhigh" => "Extra depth, uses more of your limits",
+        "max" => "Only within a session: type /effort max",
+        _ => "",
+    };
+    Effort {
+        id: id.into(),
+        about: about.into(),
+        // Claude Code ignores `max` in its settings.
+        savable: id != "max",
+    }
+}
+
+fn parse_effective(v: &Value) -> Option<Effective> {
+    let a = v["applied"].as_object()?;
+    let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_owned);
+    // The strongest source comes last.
+    let by = (v["sources"].as_array().into_iter().flatten().rev())
+        .filter(|s| {
+            ["model", "modelSettings"]
+                .iter()
+                .any(|k| !s["settings"][k].is_null())
+        })
+        .find_map(|s| match s["source"].as_str()? {
+            "userSettings" => None,
+            "policySettings" => Some("your organisation"),
+            _ => Some("other Claude Code settings"),
+        });
+    Some(Effective {
+        model: text("model"),
+        effort: text("effort"),
+        by: by.map(Into::into),
+    })
+}
+
+/// A variable that outranks the settings in every session started from this user's desktop.
+pub fn overriding_variable() -> Option<&'static str> {
+    ["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"]
+        .into_iter()
+        .find(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
+/// Model and efforts in Claude Code's user settings.
+pub fn saved() -> Result<Saved, String> {
+    load(&settings_path()).map(|(s, _)| saved_in(&s))
+}
+
+/// Short enough for the card.
+fn load(path: &Path) -> Result<(Map<String, Value>, Vec<u8>), String> {
+    read_settings(path).map_err(|_| "Claude Code's settings.json cannot be read".into())
+}
+
+fn saved_in(s: &Map<String, Value>) -> Saved {
+    let by_model = s.get("modelSettings").and_then(Value::as_object);
+    Saved {
+        model: s.get("model").and_then(Value::as_str).map(Into::into),
+        efforts: (by_model.into_iter().flatten())
+            .filter_map(|(k, v)| Some((k.clone(), v["effortLevel"].as_str()?.into())))
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// Change the settings from `old` to `new`. Only the entries that differ are touched. Claude Code's
+/// own request for this drops permission rules it cannot read, and does not take a model.
+pub fn save(old: &Saved, new: &Saved) -> Result<Saved, String> {
+    let path = settings_path();
+    let backup = crate::settings::data_dir().join("claude-model-backup.json");
+    save_at(&path, &backup, old, new)
+}
+
+fn save_at(path: &Path, backup: &Path, old: &Saved, new: &Saved) -> Result<Saved, String> {
+    let _lock = Lock::take(path);
+    let (mut s, read) = load(path)?;
+    let kept =
+        json!({"settings": path, "model": s.get("model"), "modelSettings": s.get("modelSettings")});
+    edit(&mut s, old, new)?;
+    if let Some(d) = backup.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    // Only what is changed: the rest of the file can hold secrets.
+    crate::settings::write_atomic(backup, kept.to_string().as_bytes())
+        .map_err(|e| format!("Could not save a backup: {e}"))?;
+    write_settings(path, &s, &read)
+        .map_err(|_| "settings.json changed meanwhile, or is protected")?;
+    load(path).map(|(s, _)| saved_in(&s))
+}
+
+fn edit(s: &mut Map<String, Value>, old: &Saved, new: &Saved) -> Result<(), String> {
+    const ODD: &str = "Unknown format in settings.json, left unchanged";
+    if old.model != new.model {
+        if s.get("model")
+            .is_some_and(|m| !m.is_string() && !m.is_null())
+        {
+            return Err(ODD.into());
+        }
+        match &new.model {
+            Some(m) => drop(s.insert("model".into(), json!(m))),
+            None => drop(s.shift_remove("model")),
+        }
+    }
+    let keys = old.efforts.keys().chain(new.efforts.keys());
+    for key in keys.filter(|k| old.efforts.get(*k) != new.efforts.get(*k)) {
+        let all = s.entry("modelSettings").or_insert_with(|| json!({}));
+        let all = all.as_object_mut().ok_or(ODD)?;
+        let one = all.entry(key.clone()).or_insert_with(|| json!({}));
+        let one = one.as_object_mut().ok_or(ODD)?;
+        match new.efforts.get(key) {
+            Some(e) => drop(one.insert("effortLevel".into(), json!(e))),
+            None => drop(one.shift_remove("effortLevel")),
+        }
+        // Leave no empty entries behind.
+        if one.is_empty() {
+            all.shift_remove(key);
+        }
+        if all.is_empty() {
+            s.shift_remove("modelSettings");
+        }
+    }
+    Ok(())
 }
 
 fn scope_label(v: &Value) -> Option<String> {
@@ -372,6 +538,9 @@ struct Row<'a> {
     session: Option<Cow<'a, str>>,
     #[serde(default, rename = "isSidechain")]
     sidechain: bool,
+    /// Any type, so that a change of format cannot make the row unreadable.
+    #[serde(default)]
+    effort: Option<Value>,
     #[serde(borrow)]
     message: Option<Message<'a>>,
 }
@@ -396,6 +565,7 @@ struct Session {
     last: i64,
     context: u64,
     model: Option<String>,
+    effort: Option<String>,
     window: Option<u64>,
     cost: Option<f64>,
 }
@@ -493,6 +663,7 @@ impl Local {
             if !row.sidechain {
                 s.context = usage.context();
                 s.model = msg.model.map(|m| model_name(&m));
+                s.effort = row.effort.as_ref().and_then(Value::as_str).map(Into::into);
             }
         }
     }
@@ -528,6 +699,7 @@ impl Local {
             .filter(|s| s.last > 0)
         {
             a.model = s.model.clone();
+            a.effort = s.effort.clone();
             a.session = s.tokens;
             a.context = (s.context > 0).then_some(Context {
                 tokens: s.context,
@@ -765,5 +937,110 @@ mod tests {
         assert_eq!(model_name("claude-opus-5-6"), "Opus 5.6");
         assert_eq!(model_name("claude-haiku-5-5-20260901"), "Haiku 5.5");
         assert_eq!(model_name("custom"), "Custom");
+    }
+
+    #[test]
+    fn models_and_efforts_come_from_claude_code() {
+        let m = parse_models(&json!([
+            {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)",
+             "description": "Opus 5.6 \u{b7} For everyday tasks", "supportedEffortLevels": ["low", "max"]},
+            {"value": "claude-haiku-4-5", "displayName": "Haiku 4.5"},
+            {"displayName": "no value"}
+        ]));
+        assert_eq!(m.len(), 2);
+        assert_eq!((&m[0].value, m[0].default), (&None, true));
+        assert_eq!(m[0].key, "claude-opus-5-6");
+        let savable: Vec<_> = m[0].efforts.iter().map(|e| e.savable).collect();
+        assert_eq!(savable, [true, false]);
+        assert!(m[1].efforts.is_empty() && m[1].key == "claude-haiku-4-5");
+        assert!(parse_models(&Value::Null).is_empty());
+
+        let from = |source: &str| {
+            let v = json!({"applied": {"model": "claude-opus-5-6", "effort": null},
+                "sources": [{"source": source, "settings": {"model": "x"}}]});
+            parse_effective(&v).unwrap()
+        };
+        assert_eq!(
+            from("policySettings").by.as_deref(),
+            Some("your organisation")
+        );
+        assert_eq!(
+            (from("userSettings").by, from("userSettings").effort),
+            (None, None)
+        );
+        assert_eq!(parse_effective(&json!({})), None);
+    }
+
+    #[test]
+    fn only_model_and_effort_change_in_the_settings() {
+        let d = std::env::temp_dir().join(format!("usage-widget-choice-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, b) = (d.join("settings.json"), d.join("backup.json"));
+        // In Claude Code's own layout, with a rule and a key this widget does not know.
+        let original = r#"{
+  "zeta": {
+    "deep": [
+      1.5,
+      null
+    ]
+  },
+  "permissions": {
+    "allow": [
+      "Bash(git *)",
+      "not a valid rule ((("
+    ]
+  },
+  "hooks": {},
+  "env": {
+    "TOKEN": "secret"
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "mine"
+  },
+  "modelSettings": {
+    "claude-opus-5-6": {
+      "autoCompactWindow": 500000
+    }
+  }
+}
+"#;
+        std::fs::write(&f, original).unwrap();
+        let none = Saved::default();
+        let mut some = Saved {
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        };
+        some.efforts.insert("claude-opus-5-6".into(), "high".into());
+        some.efforts.insert("claude-opus-5-5".into(), "low".into());
+        assert_eq!(save_at(&f, &b, &none, &some).unwrap(), some);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("not a valid rule (((") && text.contains("500000"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["modelSettings"]["claude-opus-5-6"]["effortLevel"], "high");
+        assert!(!std::fs::read_to_string(&b).unwrap().contains("secret"));
+        // A setting changed by another program in between is not undone with ours.
+        std::fs::write(&f, text.replace("\"mine\"", "\"theirs\"")).unwrap();
+        assert_eq!(save_at(&f, &b, &some, &none).unwrap(), none);
+        let after = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(
+            after,
+            original.replace("\"mine\"", "\"theirs\""),
+            "back to the byte"
+        );
+
+        for bad in [
+            "{ broken",
+            "[1]",
+            r#"{"model": 5}"#,
+            r#"{"modelSettings": [1]}"#,
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(save_at(&f, &b, &none, &some).is_err(), "{bad}");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), bad);
+        }
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(save_at(&f, &b, &none, &some).unwrap(), some, "no file yet");
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

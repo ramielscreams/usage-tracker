@@ -3,6 +3,7 @@
 mod alerts;
 mod backdrop;
 mod child;
+mod choice;
 mod claude;
 mod codex;
 mod engine;
@@ -10,6 +11,7 @@ mod gfx;
 mod icons;
 mod integration;
 mod model;
+mod popover;
 mod settings;
 mod startup;
 mod tail;

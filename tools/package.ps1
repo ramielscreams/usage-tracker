@@ -16,6 +16,7 @@ try {
   [void]$text.AppendLine("Licences of Usage Widget and of the third-party work it contains.`r`n")
   [void]$text.AppendLine("==== Usage Widget (MIT) ====`r`n").AppendLine([IO.File]::ReadAllText("$root\LICENSE"))
   [void]$text.AppendLine("==== Inter typeface (SIL Open Font License 1.1) ====`r`n").AppendLine([IO.File]::ReadAllText("$root\assets\fonts\Inter-LICENSE.txt"))
+  [void]$text.AppendLine("==== Lucide, for the shapes of the chevron and the check mark (ISC) ====`r`n").AppendLine([IO.File]::ReadAllText("$root\assets\icons\Lucide-LICENSE.txt"))
   [void]$text.AppendLine("==== Rust standard library (MIT OR Apache-2.0) and MinGW-w64 runtime ====`r`n`r`nCopyright (c) The Rust Project Contributors. The MIT text below applies.`r`nMinGW-w64 runtime notices: https://www.mingw-w64.org/license/`r`n")
   # The MIT option is used wherever it is offered. Same text, different authors, so it is grouped.
   $groups = $meta.packages | Where-Object name -ne 'usage-widget' | ForEach-Object {

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::child::JsonChild;
+use crate::choice::{Effective, Effort, Model};
 use crate::model::*;
 use crate::tail::{Tailer, contains, is_log, recent_logs};
 use crate::time::parse_iso;
@@ -46,7 +47,30 @@ pub fn find_exe() -> Option<PathBuf> {
     crate::find_in_path("codex.exe")
 }
 
-pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Result<Provider, Status> {
+/// Model and effort in Codex's configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    /// In the user's own `config.toml`.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// After every other source of settings.
+    pub effective: Effective,
+    version: Option<String>,
+}
+
+/// What Codex says about models along with an account read, even if that fails.
+#[derive(Default)]
+pub struct Models {
+    pub models: Vec<Model>,
+    pub config: Option<Config>,
+}
+
+pub fn query(
+    exe: &Path,
+    cwd: &Path,
+    found: &mut Models,
+    now: impl Fn() -> i64,
+) -> Result<Provider, Status> {
     let fail = |s: &str| Status::Failed(s.into());
     let mut c = JsonChild::spawn(exe, &["app-server"], cwd, Duration::from_secs(25))
         .map_err(|_| fail("Codex did not start"))?;
@@ -56,6 +80,7 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Result<Provider, 
     );
     let mut p = Provider::default();
     let (mut account, mut limits, mut usage) = (false, None, false);
+    let (mut listed, mut config, mut pages) = (false, false, 0);
     while let Some(m) = c.recv() {
         let ok = m.get("error").is_none();
         match m["id"].as_i64() {
@@ -66,6 +91,10 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Result<Provider, 
                 );
                 c.send(&json!({"method": "account/rateLimits/read", "id": 2}));
                 c.send(&json!({"method": "account/usage/read", "id": 3}));
+                c.send(&json!({"method": "model/list", "id": 4, "params": {}}));
+                c.send(
+                    &json!({"method": "config/read", "id": 5, "params": {"includeLayers": true}}),
+                );
             }
             Some(0) => return Err(fail("Codex rejected the connection")),
             Some(1) => {
@@ -93,10 +122,28 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Result<Provider, 
                         .max_by(|a, b| a.0.cmp(&b.0))
                 });
             }
+            Some(4) => {
+                let r = &m["result"];
+                found.models.extend(parse_models(&r["data"]));
+                pages += 1;
+                match r["nextCursor"].as_str().filter(|_| pages < 20) {
+                    Some(next) => drop(c.send(
+                        &json!({"method": "model/list", "id": 4, "params": {"cursor": next}}),
+                    )),
+                    None => listed = true,
+                }
+            }
+            Some(5) => {
+                config = true;
+                found.config = ok.then(|| parse_config(&m["result"]));
+            }
             _ => {}
         }
         if account && usage && limits.is_some() {
-            break;
+            if listed && config {
+                break;
+            }
+            c.hurry(Duration::from_secs(3)); // Older versions may not answer these at all.
         }
     }
     let l = limits.unwrap_or_else(|| Err(fail("Codex did not answer")))?;
@@ -109,6 +156,131 @@ pub fn query(exe: &Path, cwd: &Path, now: impl Fn() -> i64) -> Result<Provider, 
         synced_at: Some(now()),
         ..p
     })
+}
+
+fn parse_models(v: &Value) -> Vec<Model> {
+    let model = |m: &Value| {
+        let id = m["model"].as_str().or(m["id"].as_str())?;
+        let efforts = m["supportedReasoningEfforts"].as_array();
+        Some(Model {
+            value: Some(id.into()),
+            key: id.into(),
+            name: m["displayName"].as_str().unwrap_or(id).into(),
+            about: m["description"].as_str().unwrap_or("").into(),
+            efforts: (efforts.into_iter().flatten())
+                .filter_map(|e| {
+                    Some(Effort {
+                        id: e["reasoningEffort"].as_str()?.into(),
+                        about: e["description"].as_str().unwrap_or("").into(),
+                        savable: true,
+                    })
+                })
+                .collect(),
+            default_effort: m["defaultReasoningEffort"].as_str().map(Into::into),
+            default: m["isDefault"] == true,
+        })
+    };
+    (v.as_array().into_iter().flatten())
+        .filter(|m| m["hidden"] != true)
+        .filter_map(model)
+        .collect()
+}
+
+fn parse_config(v: &Value) -> Config {
+    let text = |v: &Value, k: &str| v[k].as_str().map(str::to_owned);
+    let own = |l: &&Value| l["name"]["type"] == "user" && l["name"]["profile"].is_null();
+    let user = (v["layers"].as_array().into_iter().flatten()).find(own);
+    let null = Value::Null;
+    let mine = user.map_or(&null, |l| &l["config"]);
+    let origin = |k: &str| {
+        let n = &v["origins"][k]["name"];
+        match n["type"].as_str()? {
+            "user" => n["profile"].as_str().map(|p| format!("profile {p}")),
+            "project" => Some("a project setting".into()),
+            "sessionFlags" => Some("a start option".into()),
+            _ => Some("your organisation".into()),
+        }
+    };
+    Config {
+        model: text(mine, "model"),
+        effort: text(mine, "model_reasoning_effort"),
+        effective: Effective {
+            model: text(&v["config"], "model"),
+            effort: text(&v["config"], "model_reasoning_effort"),
+            by: origin("model").or_else(|| origin("model_reasoning_effort")),
+        },
+        version: user.and_then(|l| text(l, "version")),
+    }
+}
+
+/// Read the configuration, after changing model and effort in the user's `config.toml` if asked.
+/// Codex edits the file itself, which keeps comments and refuses to overwrite a newer version.
+pub fn configure(
+    exe: &Path,
+    cwd: &Path,
+    set: Option<(Option<String>, Option<String>)>,
+) -> (Option<Config>, Option<String>) {
+    let fail = |s: &str| (None, Some(s.to_owned()));
+    let Ok(mut c) = JsonChild::spawn(exe, &["app-server"], cwd, Duration::from_secs(20)) else {
+        return fail("Codex did not start");
+    };
+    let mut id = 0;
+    let mut ask = |method: &str, params: Value| -> Option<Value> {
+        id += 1;
+        c.send(&json!({"method": method, "id": id, "params": params}));
+        loop {
+            let m = c.recv()?;
+            if m["id"] == id {
+                if method == "initialize" {
+                    c.send(&json!({"method": "initialized"}));
+                }
+                return Some(m);
+            }
+        }
+    };
+    ask(
+        "initialize",
+        json!({"clientInfo": {"name": "usage_widget", "title": "Usage Widget", "version": env!("CARGO_PKG_VERSION")}}),
+    );
+    let read = |ask: &mut dyn FnMut(&str, Value) -> Option<Value>| {
+        let m = ask("config/read", json!({"includeLayers": true}))?;
+        Some(m.get("result").map(parse_config))
+    };
+    const UNREADABLE: &str = "Codex cannot read its config.toml, so it was left unchanged";
+    let mut now = match read(&mut ask) {
+        Some(Some(c)) => c,
+        Some(None) => return fail(UNREADABLE),
+        None => return fail("Codex did not answer"),
+    };
+    let Some((model, effort)) = set else {
+        return (Some(now), None);
+    };
+    let mut error = None;
+    for _ in 0..3 {
+        // A null removes the entry.
+        let edit = |k: &str, v: &Option<String>| json!({"keyPath": k, "value": v, "mergeStrategy": "replace"});
+        let answer = ask(
+            "config/batchWrite",
+            json!({"edits": [edit("model", &model), edit("model_reasoning_effort", &effort)], "expectedVersion": now.version}),
+        );
+        let conflict = answer.as_ref().is_some_and(|a| {
+            a["error"]["data"]["config_write_error_code"] == "configVersionConflict"
+        });
+        error = match answer {
+            Some(a) if a.get("error").is_none() => None,
+            Some(_) if conflict => Some("Codex's settings keep changing. Please try again"),
+            Some(_) => Some("Codex did not accept the change"),
+            None => Some("Codex did not answer"),
+        };
+        match read(&mut ask) {
+            Some(Some(c)) => now = c,
+            _ => return fail(error.unwrap_or("Codex did not confirm the change")),
+        }
+        if !conflict {
+            break;
+        }
+    }
+    (Some(now), error.map(Into::into))
 }
 
 pub fn parse_limits(v: &Value, at: i64) -> Result<Provider, Status> {
@@ -257,6 +429,8 @@ struct Payload<'a> {
     #[serde(borrow, default)]
     model: Option<Cow<'a, str>>,
     #[serde(default)]
+    effort: Option<Value>,
+    #[serde(default)]
     usage: Option<Usage>,
     #[serde(default)]
     info: Option<Info>,
@@ -279,6 +453,7 @@ struct Thread {
     last_total: Usage,
     context: Option<Context>,
     model: Option<String>,
+    effort: Option<String>,
     turn_open: bool,
     last: i64,
 }
@@ -356,7 +531,10 @@ impl Local {
         t.last = t.last.max(at);
         let p = r.payload;
         match (r.kind.as_ref(), p.kind.as_deref()) {
-            ("turn_context", _) => t.model = p.model.map(|m| m.into_owned()).or(t.model.take()),
+            ("turn_context", _) => {
+                t.model = p.model.map(|m| m.into_owned()).or(t.model.take());
+                t.effort = p.effort.as_ref().and_then(Value::as_str).map(Into::into);
+            }
             ("token_usage_record", _) => {
                 if let (Some(id), Some(u)) = (p.response_id, p.usage)
                     && self.seen.insert(hash(&id))
@@ -434,6 +612,7 @@ impl Local {
             .filter(|t| t.last > 0)
         {
             a.model = t.model.as_deref().map(model_name);
+            a.effort = t.effort.clone();
             a.session = t.tokens().0;
             a.context = t.context;
             a.last_activity = Some(t.last);
@@ -653,5 +832,31 @@ mod tests {
             ["", "_a__b_", "\u{e9}"].map(plan_name),
             ["", "A B", "\u{c9}"]
         );
+    }
+
+    #[test]
+    fn models_and_configuration_come_from_codex() {
+        let m = parse_models(&json!([
+            {"id": "a", "model": "gpt-a", "displayName": "GPT-A", "hidden": false, "isDefault": true,
+             "defaultReasoningEffort": "low",
+             "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast"}, {"reasoningEffort": "ultra"}]},
+            {"id": "b", "hidden": true}
+        ]));
+        assert_eq!(m.len(), 1, "hidden ones are left out");
+        assert_eq!(m[0].value.as_deref(), Some("gpt-a"));
+        assert_eq!((m[0].efforts.len(), m[0].default), (2, true));
+        assert_eq!(m[0].efforts[0].about, "Fast");
+
+        let user = json!({"name": {"type": "user", "profile": null}, "version": "v1", "config": {"model": "gpt-a"}});
+        let c = parse_config(&json!({
+            "config": {"model": "gpt-b", "model_reasoning_effort": "high"},
+            "origins": {"model": {"name": {"type": "project"}}, "model_reasoning_effort": {"name": {"type": "user", "profile": null}}},
+            "layers": [{"name": {"type": "project"}, "config": {"model": "gpt-b"}}, user]
+        }));
+        assert_eq!((c.model.as_deref(), c.effort), (Some("gpt-a"), None));
+        assert_eq!(c.effective.model.as_deref(), Some("gpt-b"));
+        assert_eq!(c.effective.by.as_deref(), Some("a project setting"));
+        assert_eq!(c.version.as_deref(), Some("v1"));
+        assert_eq!(parse_config(&json!({"config": {}})), Config::default());
     }
 }

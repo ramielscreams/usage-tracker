@@ -1,10 +1,13 @@
 //! What the widget shows. Pure drawing from a snapshot: no window, no I/O.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
-use crate::gfx::{Align, Canvas, Font, Pixels, Rgba, rgba};
+use crate::choice::{Choice, Effort, Model, Pick, State, effort_name};
+use crate::engine::Which;
+use crate::gfx::{Align, Canvas, Font, Pixels, RADIUS, Rgba, rgba};
 use crate::model::*;
 use crate::settings::{Show, Size};
 use crate::time::{countdown, local};
@@ -16,6 +19,7 @@ const STEP: f32 = 184.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
+    high_contrast: bool,
     /// Whether the wallpaper shows through `tint`.
     pub glass: bool,
     tint: Rgba,
@@ -43,6 +47,7 @@ impl Theme {
                 rgba(if high_contrast { 0 } else { 0x242426 }, 1.0)
             };
             Self {
+                high_contrast,
                 glass,
                 tint,
                 text: rgba(0xFFFFFF, up(0.94)),
@@ -64,6 +69,7 @@ impl Theme {
                 rgba(if high_contrast { 0xFFFFFF } else { 0xF5F5F7 }, 1.0)
             };
             Self {
+                high_contrast,
                 glass,
                 tint,
                 text: rgba(0x000000, up(0.88)),
@@ -78,6 +84,25 @@ impl Theme {
                 shadow: 0.07,
                 light: 0.75,
             }
+        }
+    }
+
+    /// The chosen part of a control, and the text on it.
+    fn thumb(&self) -> Rgba {
+        match self {
+            t if t.high_contrast => t.text,
+            t if t.shadow > 0.1 => t.track, // Dark: the control's own lightening, twice.
+            t => Rgba { a: 1.0, ..t.tint },
+        }
+    }
+    fn on_thumb(&self) -> Rgba {
+        if self.high_contrast {
+            Rgba {
+                a: 1.0,
+                ..self.tint
+            }
+        } else {
+            self.text
         }
     }
 
@@ -106,8 +131,53 @@ pub struct View<'a> {
     pub icons: &'a Icons,
     /// Blurred wallpaper and where all of it lies relative to the card.
     pub wallpaper: Option<(&'a Pixels, D2D_RECT_F)>,
+    /// Height there is for the card on this screen.
+    pub room: f32,
+    pub touch: &'a Touch,
     /// Bar and ring fill currently on screen, by limit. Differs from the snapshot mid-transition.
     pub fills: &'a BTreeMap<String, f32>,
+}
+
+/// Something in the details that can be clicked.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Hit {
+    /// The field that opens the list of models.
+    Models(Which),
+    /// The same for efforts, when they do not fit side by side.
+    Efforts(Which),
+    /// With the key of the model it is for.
+    Effort(Which, String, String),
+    Undo(Which),
+    Defaults(Which),
+    /// Open the app that keeps its own model selector.
+    App(Which),
+}
+
+/// What the pointer is over, and where the last frame drew something to click.
+#[derive(Default)]
+pub struct Touch {
+    pub over: Option<Hit>,
+    /// The field whose list is open.
+    pub open: Option<Hit>,
+    pub hits: RefCell<Vec<(D2D_RECT_F, Hit)>>,
+    /// Whether the Claude and ChatGPT apps can be opened.
+    pub apps: [bool; 2],
+}
+
+impl Touch {
+    pub fn at(&self, x: f32, y: f32) -> Option<(D2D_RECT_F, Hit)> {
+        let inside = |r: &D2D_RECT_F| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        self.hits.borrow().iter().find(|(r, _)| inside(r)).cloned()
+    }
+}
+
+fn area(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
 }
 
 const BIG: Font = Font {
@@ -252,6 +322,26 @@ struct Side<'a> {
     /// The other product drawing on the same limits.
     shared_with: Option<&'static str>,
     icon: Option<&'a Pixels>,
+    /// Model and effort of new sessions, for tools that let other programs set them.
+    choice: Option<(Which, &'a Choice)>,
+    /// The app whose model can only be chosen in the app itself.
+    app: Option<Which>,
+}
+
+impl Side<'_> {
+    /// Nothing to control when the tool is missing or turned off.
+    fn picker(&self) -> Option<(Which, &Choice)> {
+        self.choice
+            .filter(|_| !matches!(self.p.status, Status::NotInstalled | Status::Off))
+    }
+
+    fn picker_height(&self) -> f32 {
+        let Some((_, c)) = self.picker() else {
+            return 0.0;
+        };
+        let efforts = c.current().is_some_and(|m| !m.efforts.is_empty());
+        FIELD + 4.0 + if efforts { FIELD + 6.0 } else { 0.0 } + 20.0
+    }
 }
 
 impl<'a> View<'a> {
@@ -271,6 +361,8 @@ impl<'a> View<'a> {
                 agent: Some(&s.claude_code),
                 shared_with: None,
                 icon: i.claude.as_ref(),
+                choice: Some((Which::Claude, &s.claude_choice)),
+                app: Some(Which::Claude),
             },
             Side {
                 name: "ChatGPT",
@@ -281,6 +373,8 @@ impl<'a> View<'a> {
                 agent: None,
                 shared_with: shared.then_some("Codex"),
                 icon: i.openai.as_ref(),
+                choice: None,
+                app: Some(Which::Codex),
             },
             Side {
                 name: "Codex",
@@ -291,6 +385,8 @@ impl<'a> View<'a> {
                 agent: Some(&s.codex),
                 shared_with: shared.then_some("ChatGPT"),
                 icon: i.codex.as_ref(),
+                choice: Some((Which::Codex, &s.codex_choice)),
+                app: None,
             },
         ];
         let shown = shown(self.show);
@@ -318,10 +414,11 @@ impl<'a> View<'a> {
     }
 
     pub fn draw(&self, c: &Canvas, size: Size, details: bool) {
-        let (w, h) = card_size(self.snap, self.show, size, details, self.now);
+        let (w, h) = self.size(size, details);
+        self.touch.hits.borrow_mut().clear();
         let t = &self.theme;
         c.card(w, h, t.tint, self.wallpaper.filter(|_| t.glass));
-        c.card_edge(w, h, t.shadow, t.light, 1.0);
+        c.card_edge(w, h, RADIUS, t.shadow, t.light);
         match (details, size) {
             (true, _) => self.details(c, w),
             (_, Size::Small) => self.small(c),
@@ -695,7 +792,9 @@ impl<'a> View<'a> {
     fn details(&self, c: &Canvas, w: f32) {
         let t = &self.theme;
         let mut y = 12.0;
-        for (i, s) in self.sides().iter().enumerate() {
+        let sides = self.sides();
+        let all = self.detail_rows(&sides);
+        for (i, (s, rows)) in sides.iter().zip(all).enumerate() {
             if i > 0 {
                 y += 8.0;
                 c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
@@ -721,17 +820,28 @@ impl<'a> View<'a> {
                 Align::Right,
             );
             y += 26.0;
-            for (label, note, value) in rows(s, self.now) {
+            if let Some((which, choice)) = s.picker() {
+                self.picker(c, which, choice, y, w - 2.0 * PAD);
+                y += s.picker_height();
+            }
+            for (label, note, value) in rows {
+                if let Some(app) = s.app.filter(|_| value == OPEN) {
+                    let tw = c.width(OPEN, STRONG);
+                    let r = area(w - PAD - tw - 8.0, y - 2.0, tw + 16.0, ROW + 4.0);
+                    self.link(c, OPEN, r, Hit::App(app));
+                }
                 c.text(&label, PAD, y + 13.0, 108.0, BODY, t.second, Align::Left);
-                c.text(
-                    &value,
-                    PAD,
-                    y + 13.0,
-                    w - 2.0 * PAD,
-                    STRONG,
-                    t.text,
-                    Align::Right,
-                );
+                if value != OPEN {
+                    c.text(
+                        &value,
+                        PAD,
+                        y + 13.0,
+                        w - 2.0 * PAD,
+                        STRONG,
+                        t.text,
+                        Align::Right,
+                    );
+                }
                 c.text(
                     &note,
                     PAD + 112.0,
@@ -746,9 +856,449 @@ impl<'a> View<'a> {
             }
         }
     }
+
+    /// Text that does something when clicked.
+    fn link(&self, c: &Canvas, text: &str, r: D2D_RECT_F, hit: Hit) {
+        let t = &self.theme;
+        if self.touch.over.as_ref() == Some(&hit) {
+            c.round(r, 7.0, t.track, None);
+        }
+        let base = (r.top + r.bottom) / 2.0 + 4.0;
+        c.text(
+            text,
+            r.left,
+            base,
+            r.right - r.left,
+            STRONG,
+            t.text,
+            Align::Center,
+        );
+        self.touch.hits.borrow_mut().push((r, hit));
+    }
+
+    /// The model field, the efforts below it and one line on how the settings stand.
+    fn picker(&self, c: &Canvas, which: Which, choice: &Choice, y: f32, w: f32) {
+        let t = &self.theme;
+        let model = choice.current();
+        c.text("Model", PAD, y + 16.0, 108.0, BODY, t.second, Align::Left);
+        let known = choice.saved.as_ref();
+        let name = match (model, known.and_then(|s| s.model.as_ref())) {
+            (Some(m), _) => model_title(choice, m),
+            // Set to something the tool does not list.
+            (None, Some(id)) => id.clone(),
+            (None, None) if matches!(choice.state, State::Failed(_)) => "Unavailable".into(),
+            (None, None) => "Checking".into(),
+        };
+        let ready = known.is_some() && !choice.models.is_empty();
+        let field = area(PAD + 112.0, y, w - 112.0, FIELD);
+        self.field(c, &name, field, ready.then_some(Hit::Models(which)));
+        let mut y = y + FIELD + 4.0;
+
+        let mut hint = None;
+        if let Some(m) = model.filter(|m| !m.efforts.is_empty()) {
+            y += 2.0;
+            let now = choice.effort();
+            let whole = area(PAD, y, w, FIELD);
+            if let Some(xs) = segments(c, &m.efforts, w) {
+                self.box_(c, whole);
+                for (e, (x, sw)) in m.efforts.iter().zip(xs) {
+                    let hit = Hit::Effort(which, m.key.clone(), e.id.clone());
+                    let r = area(PAD + x, y, sw, FIELD);
+                    let (on, over) = (now == Some(&e.id), self.touch.over.as_ref() == Some(&hit));
+                    if on {
+                        let thumb = area(r.left, y + 2.0, sw, FIELD - 4.0);
+                        c.round(thumb, FIELD / 2.0 - 2.0, t.thumb(), None);
+                    }
+                    let ink = match () {
+                        _ if on => t.on_thumb(),
+                        _ if !e.savable => t.third,
+                        _ if over => t.text,
+                        _ => t.second,
+                    };
+                    let font = if on { STRONG } else { BODY };
+                    let base = y + 16.0;
+                    c.text(
+                        &effort_name(&e.id),
+                        r.left,
+                        base,
+                        sw,
+                        font,
+                        ink,
+                        Align::Center,
+                    );
+                    if over {
+                        hint = Some(e.about.as_str()).filter(|a| !a.is_empty());
+                    }
+                    self.touch.hits.borrow_mut().push((r, hit));
+                }
+            } else {
+                c.text(
+                    "Reasoning",
+                    PAD,
+                    y + 16.0,
+                    108.0,
+                    BODY,
+                    t.second,
+                    Align::Left,
+                );
+                let name = now.map_or("Default".into(), effort_name);
+                let field = area(PAD + 112.0, y, w - 112.0, FIELD);
+                self.field(c, &name, field, Some(Hit::Efforts(which)));
+            }
+            y += FIELD + 4.0;
+        }
+
+        // Undo right after a change, otherwise the way back to the tool's own defaults.
+        let action = if choice.after(&Pick::Undo).is_some() {
+            Some(("Undo", Hit::Undo(which)))
+        } else if choice.customised() && choice.state != State::Pending {
+            Some(("Restore defaults", Hit::Defaults(which)))
+        } else {
+            None
+        };
+        let mut room = w;
+        if let Some((text, hit)) = action {
+            let tw = c.width(text, STRONG);
+            self.link(
+                c,
+                text,
+                area(PAD + w - tw - 8.0, y - 2.0, tw + 16.0, FIELD),
+                hit,
+            );
+            room -= tw + 16.0;
+        }
+        let (dot, text) = standing(which, choice);
+        let mut x = PAD;
+        if let (Some(level), None) = (dot, hint) {
+            let color = [t.good, t.accent, t.warn, t.bad][level as usize];
+            c.pill(x, y + 7.0, 6.0, 6.0, color);
+            x += 10.0;
+        }
+        let text = hint.unwrap_or(&text);
+        c.text(
+            text,
+            x,
+            y + 13.5,
+            room - (x - PAD),
+            NOTE,
+            t.second,
+            Align::Left,
+        );
+    }
+
+    /// The background of a control.
+    fn box_(&self, c: &Canvas, r: D2D_RECT_F) {
+        let t = &self.theme;
+        if t.high_contrast {
+            c.round(r, FIELD / 2.0, t.text, Some(1.0));
+        } else {
+            c.round(r, FIELD / 2.0, t.track, None);
+        }
+    }
+
+    /// A field that opens a list. Without a hit it only shows its text.
+    fn field(&self, c: &Canvas, text: &str, r: D2D_RECT_F, hit: Option<Hit>) {
+        let t = &self.theme;
+        self.box_(c, r);
+        let ink = if hit.is_some() { t.text } else { t.second };
+        if hit.is_some() && (self.touch.over == hit || self.touch.open == hit) {
+            c.round(r, FIELD / 2.0, t.line, None);
+        }
+        let w = r.right - r.left;
+        c.text(
+            text,
+            r.left + 10.0,
+            r.top + 16.0,
+            w - 34.0,
+            STRONG,
+            ink,
+            Align::Left,
+        );
+        if let Some(hit) = hit {
+            let (x, y) = (r.right - 20.0, r.top + 6.0);
+            c.lines(
+                &[(x + 3.0, y + 4.5), (x + 6.0, y + 7.5), (x + 9.0, y + 4.5)],
+                1.5,
+                t.second,
+            );
+            self.touch.hits.borrow_mut().push((r, hit));
+        }
+    }
+
+    /// The rows of every section. On a screen too low for all of them only the limits stay.
+    fn detail_rows(&self, sides: &[Side]) -> Vec<Vec<Row>> {
+        let mut all: Vec<_> = sides.iter().map(|s| rows(s, self.now)).collect();
+        for (s, rows) in sides.iter().zip(&mut all) {
+            if let Some(app) = s.app {
+                let (label, note) = match app {
+                    Which::Claude => ("Claude app", "Model is chosen in the app"),
+                    Which::Codex => ("Model", "Chosen in the ChatGPT app"),
+                };
+                let value = if self.touch.apps[app as usize] {
+                    OPEN
+                } else {
+                    ""
+                };
+                let at = if s.choice.is_some() { rows.len() } else { 0 };
+                rows.insert(at, (label.into(), note.into(), value.into()));
+            }
+        }
+        if details_height(sides, &all) > self.room {
+            for (s, rows) in sides.iter().zip(&mut all) {
+                let keep = s.limits.len().max(1) + s.choice.is_none() as usize;
+                let mut i = 0;
+                rows.retain(|(label, ..)| {
+                    i += 1;
+                    i <= keep || label == FAILED
+                });
+            }
+        }
+        all
+    }
+
+    fn size(&self, size: Size, details: bool) -> (f32, f32) {
+        if details {
+            let sides = self.sides();
+            return (380.0, details_height(&sides, &self.detail_rows(&sides)));
+        }
+        card_size(self.snap, self.show, size, self.now)
+    }
 }
 
+/// Height of a field or a row of efforts.
+const FIELD: f32 = 24.0;
+const OPEN: &str = "Open";
+const FAILED: &str = "Last attempt";
 const ROW: f32 = 18.0;
+
+/// (label, note, value)
+type Row = (String, String, String);
+
+fn details_height(sides: &[Side], rows: &[Vec<Row>]) -> f32 {
+    let n = sides.len() as f32;
+    let lines: usize = rows.iter().map(Vec::len).sum();
+    let pickers: f32 = sides.iter().map(Side::picker_height).sum();
+    12.0 + n * 26.0 + (n - 1.0) * 14.0 + lines as f32 * ROW + pickers + 14.0
+}
+
+/// The tool's default is named after the model it stands for at the moment.
+fn model_title(c: &Choice, m: &Model) -> String {
+    if m.value.is_some() {
+        return m.name.clone();
+    }
+    let same = c
+        .models
+        .iter()
+        .find(|o| o.value.is_some() && o.key == m.key);
+    same.map_or("Default".into(), |o| format!("Default · {}", o.name))
+}
+
+/// Left edge and width of each effort in a control `w` wide, or `None` if they do not fit.
+fn segments(c: &Canvas, efforts: &[Effort], w: f32) -> Option<Vec<(f32, f32)>> {
+    // Measured bold throughout, so that choosing one moves nothing.
+    let widths: Vec<f32> = (efforts.iter())
+        .map(|e| c.width(&effort_name(&e.id), STRONG))
+        .collect();
+    spread(&widths, w)
+}
+
+fn spread(widths: &[f32], w: f32) -> Option<Vec<(f32, f32)>> {
+    const INSET: f32 = 2.0;
+    let (n, inner) = (widths.len() as f32, w - 2.0 * INSET);
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    let spare = (inner - widths.iter().sum::<f32>()) / n;
+    let mut x = INSET;
+    let mut place = |sw: f32| {
+        x += sw;
+        (x - sw, sw)
+    };
+    if widest + 12.0 <= inner / n {
+        Some(widths.iter().map(|_| place(inner / n)).collect())
+    } else if spare >= 10.0 {
+        Some(widths.iter().map(|v| place(v + spare)).collect())
+    } else {
+        None
+    }
+}
+
+/// How the settings stand: dot (good, pending, warning, bad) and text.
+fn standing(which: Which, c: &Choice) -> (Option<u8>, String) {
+    let scope = match which {
+        Which::Claude => "new terminal sessions",
+        Which::Codex => "new Codex threads",
+    };
+    match &c.state {
+        _ if c.saved.is_none() && c.state == State::Ready => (None, "Reading the settings".into()),
+        State::Ready => (None, format!("For {scope}, not running ones")),
+        State::Pending => (Some(1), "Pending".into()),
+        State::Saved => (Some(0), format!("Saved for {scope}")),
+        State::Overridden(by) => (Some(2), format!("Overridden by {by}")),
+        State::Failed(why) => (Some(3), why.clone()),
+    }
+}
+
+/// The model controls in words, for screen readers.
+pub fn choices(s: &Snapshot) -> String {
+    [
+        (Which::Claude, &s.claude_choice),
+        (Which::Codex, &s.codex_choice),
+    ]
+    .into_iter()
+    .filter_map(|(w, c)| {
+        let effort = c
+            .effort()
+            .map(effort_name)
+            .unwrap_or_else(|| "default".into());
+        let name = if w == Which::Claude {
+            "Claude Code"
+        } else {
+            "Codex"
+        };
+        Some(format!(
+            "{name} model {}, reasoning {effort}. {}",
+            model_title(c, c.current()?),
+            standing(w, c).1
+        ))
+    })
+    .collect::<Vec<_>>()
+    .join(". ")
+}
+
+// The list that opens from a field ---------------------------------------------------------------
+
+pub struct Item {
+    pub name: String,
+    pub about: String,
+    /// The current choice.
+    pub on: bool,
+    pub enabled: bool,
+    pub pick: Pick,
+}
+
+/// Models, or efforts of the current model, as entries of a list.
+pub fn items(c: &Choice, efforts: bool) -> Vec<Item> {
+    let Some(saved) = &c.saved else {
+        return vec![];
+    };
+    if efforts {
+        let now = c.effort();
+        let all = (c.current()).map(|m| m.efforts.iter().map(|e| (m.key.clone(), e)));
+        return (all.into_iter().flatten())
+            .map(|(key, e)| Item {
+                name: effort_name(&e.id),
+                about: e.about.clone(),
+                on: now == Some(&e.id),
+                enabled: e.savable,
+                pick: Pick::Effort(key, e.id.clone()),
+            })
+            .collect();
+    }
+    let current = c.current().map(|m| &m.value);
+    (c.models.iter())
+        .map(|m| Item {
+            name: m.name.clone(),
+            about: m.about.clone(),
+            on: current == Some(&m.value) || (saved.model.is_some() && m.value == saved.model),
+            enabled: true,
+            pick: Pick::Model(m.value.clone()),
+        })
+        .collect()
+}
+
+pub struct List<'a> {
+    /// Every entry, for a column width that stays while scrolling.
+    pub all: &'a [Item],
+    /// Entries in view, and the one the keyboard or pointer is on.
+    pub items: &'a [&'a Item],
+    pub selected: Option<usize>,
+    /// The text searched for, when there is a search row.
+    pub search: Option<&'a str>,
+    /// Position and length of the scroll mark, as shares of the list, if not all fits.
+    pub scroll: Option<(f32, f32)>,
+}
+
+pub const LIST_ROW: f32 = 24.0;
+pub const LIST_INSET: f32 = 5.0;
+
+impl List<'_> {
+    pub fn draw(&self, c: &Canvas, t: &Theme, w: f32, h: f32) {
+        let solid = Rgba { a: 1.0, ..t.tint };
+        let whole = area(0.0, 0.0, w, h);
+        c.round(whole, 12.0, solid, None);
+        c.card_edge(w, h, 12.0, t.shadow, t.light);
+        c.round(whole, 12.0, t.line, Some(1.0));
+        let mut y = LIST_INSET;
+        if let Some(q) = self.search {
+            let (x, cy) = (LIST_INSET + 13.0, y + 11.0);
+            c.arc(x, cy, 3.5, 1.4, 1.0, t.third);
+            c.lines(&[(x + 2.8, cy + 2.8), (x + 5.0, cy + 5.0)], 1.4, t.third);
+            let (text, ink) = if q.is_empty() {
+                ("Search", t.third)
+            } else {
+                (q, t.text)
+            };
+            c.text(text, 30.0, y + 16.0, w - 44.0, BODY, ink, Align::Left);
+            if !q.is_empty() {
+                let end = 31.0 + c.width(q, BODY).min(w - 44.0);
+                c.rect(end, y + 6.0, 1.0, 12.0, t.accent);
+            }
+            y += LIST_ROW;
+            c.rect(LIST_INSET, y - 1.0, w - 2.0 * LIST_INSET, 1.0, t.line);
+        }
+        if self.items.is_empty() {
+            c.text(
+                "No match",
+                30.0,
+                y + 16.0,
+                w - 44.0,
+                BODY,
+                t.second,
+                Align::Left,
+            );
+        }
+        let names = self.all.iter().map(|i| c.width(&i.name, STRONG));
+        let x = 30.0 + names.fold(0.0, f32::max) + 12.0;
+        for (i, item) in self.items.iter().enumerate() {
+            let row = area(LIST_INSET, y, w - 2.0 * LIST_INSET, LIST_ROW);
+            if self.selected == Some(i) {
+                let outline = t.high_contrast.then_some(1.0);
+                c.round(
+                    row,
+                    7.0,
+                    if t.high_contrast { t.text } else { t.track },
+                    outline,
+                );
+            }
+            if item.on {
+                let (x, y) = (LIST_INSET + 7.0, y + 6.0);
+                let ink = if t.high_contrast { t.text } else { t.accent };
+                c.lines(
+                    &[(x + 10.0, y + 3.0), (x + 4.5, y + 8.5), (x + 2.0, y + 6.0)],
+                    1.5,
+                    ink,
+                );
+            }
+            let font = if item.on { STRONG } else { BODY };
+            let ink = if item.enabled { t.text } else { t.third };
+            c.text(&item.name, 30.0, y + 16.0, w - 44.0, font, ink, Align::Left);
+            c.text(
+                &item.about,
+                x,
+                y + 16.0,
+                w - 14.0 - x,
+                NOTE,
+                t.third,
+                Align::Left,
+            );
+            y += LIST_ROW;
+        }
+        if let Some((at, len)) = self.scroll {
+            let top = h - LIST_INSET - self.items.len() as f32 * LIST_ROW;
+            let all = h - LIST_INSET - top;
+            c.pill(w - 4.5, top + at * all, 2.5, (len * all).max(12.0), t.third);
+        }
+    }
+}
 
 fn short_date(iso: &str) -> String {
     let month = iso
@@ -768,8 +1318,8 @@ fn short_date(iso: &str) -> String {
 }
 
 /// Details for one provider as (label, note, value).
-fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
-    let mut v: Vec<(String, String, String)> = vec![];
+fn rows(s: &Side, now: i64) -> Vec<Row> {
+    let mut v: Vec<Row> = vec![];
     for l in s.limits {
         let note = match l.resets_at {
             Some(r) if s.p.freshness(l, now) == Freshness::Live => {
@@ -829,6 +1379,19 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
             tokens(a.today.total()),
         ));
     }
+    // The newest session's own model, which its tool may have started it with.
+    if let Some((a, m)) = s.agent.and_then(|a| Some((a, a.model.as_ref()?))) {
+        v.push((
+            if a.working > 0 {
+                "Active session"
+            } else {
+                "Last session"
+            }
+            .into(),
+            m.clone(),
+            a.effort.as_deref().map(effort_name).unwrap_or_default(),
+        ));
+    }
     if let Some(a) = s.agent.filter(|a| a.session.total() > 0) {
         v.push((
             "This session".into(),
@@ -866,7 +1429,7 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
         s.p.credits.clone().unwrap_or_else(|| "Unavailable".into()),
     ));
     if let Status::Failed(why) = &s.p.status {
-        v.push(("Last attempt".into(), why.clone(), "Failed".into()));
+        v.push((FAILED.into(), why.clone(), "Failed".into()));
     }
     let source = s
         .limits
@@ -916,8 +1479,24 @@ pub fn openai_name(s: &Snapshot, show: Show) -> Option<&'static str> {
     }
 }
 
-/// Card size in DIPs.
-pub fn card_size(s: &Snapshot, show: Show, size: Size, details: bool, now: i64) -> (f32, f32) {
+/// Size of the card with the details open, in DIPs.
+pub fn details_size(s: &Snapshot, show: Show, now: i64, room: f32, touch: &Touch) -> (f32, f32) {
+    let v = View {
+        snap: s,
+        show,
+        now,
+        theme: Theme::new(true, false, false),
+        icons: &Icons::default(),
+        wallpaper: None,
+        room,
+        touch,
+        fills: &BTreeMap::new(),
+    };
+    v.size(Size::Medium, true)
+}
+
+/// Card size in DIPs, without details.
+pub fn card_size(s: &Snapshot, show: Show, size: Size, now: i64) -> (f32, f32) {
     let [claude, chatgpt, codex] = shown(show).map(|on| on as u8 as f32);
     let n = claude + chatgpt + codex;
     let v = View {
@@ -927,14 +1506,11 @@ pub fn card_size(s: &Snapshot, show: Show, size: Size, details: bool, now: i64) 
         theme: Theme::new(true, false, false),
         icons: &Icons::default(),
         wallpaper: None,
+        room: 0.0,
+        touch: &Touch::default(),
         fills: &BTreeMap::new(),
     };
     let sides = v.sides();
-    if details {
-        let lines: usize = sides.iter().map(|x| rows(x, now).len()).sum();
-        let h = 12.0 + n * 26.0 + (n - 1.0) * 14.0 + lines as f32 * ROW + 14.0;
-        return (380.0, h);
-    }
     let w = 2.0 * PAD + COLUMN + (n - 1.0) * STEP;
     match size {
         Size::Small => (20.0 + n * 80.0, 180.0),
@@ -1091,7 +1667,7 @@ mod tests {
 
     #[test]
     fn a_third_section_widens_the_card_and_nothing_else() {
-        let size = |show, size| card_size(&Snapshot::default(), show, size, false, 0);
+        let size = |show, size| card_size(&Snapshot::default(), show, size, 0);
         // What version 1.0.1 drew for two.
         let two = Show {
             codex: false,
@@ -1117,7 +1693,7 @@ mod tests {
         let mut s = Snapshot::default();
         s.openai.limits = vec![lim(1.0, None, 0), extra.clone(), extra];
         let gap = |show, lines: f32| {
-            (card_size(&s, show, Size::Large, false, 0).1 - 26.0 - 166.0 - 52.0 - 6.0) / lines
+            (card_size(&s, show, Size::Large, 0).1 - 26.0 - 166.0 - 52.0 - 6.0) / lines
         };
         let codex = Show {
             codex: true,
@@ -1135,7 +1711,7 @@ mod tests {
         s.openai.account_day = Some(("2026-12-28".into(), 5));
         s.codex.known = true;
         s.codex.session.input = 7;
-        let (icons, fills) = (Icons::default(), BTreeMap::new());
+        let (icons, fills, touch) = (Icons::default(), BTreeMap::new(), Touch::default());
         let view = |snap| View {
             snap,
             show: ALL,
@@ -1143,6 +1719,8 @@ mod tests {
             theme: Theme::new(true, false, false),
             icons: &icons,
             wallpaper: None,
+            room: 2000.0,
+            touch: &touch,
             fills: &fills,
         };
         let v = view(&s);
@@ -1201,5 +1779,51 @@ mod tests {
         let text = summary(&s, ALL, now);
         assert!(text.contains("ChatGPT and Codex left as of"), "{text}");
         assert!(text.encode_utf16().count() <= 127, "{}", text.len());
+    }
+
+    #[test]
+    fn efforts_sit_side_by_side_only_when_they_fit() {
+        // Low, Medium, High, Extra High, Max, Ultra, Persistent as measured, and one more.
+        let seven = [24.0, 47.0, 26.0, 55.0, 23.0, 28.0, 54.0];
+        let x = spread(&seven, 344.0).unwrap();
+        assert_eq!(x.len(), 7);
+        for (w, (_, sw)) in seven.iter().zip(&x) {
+            assert!(sw - w >= 10.0);
+        }
+        let (at, last) = x[6];
+        assert!((at + last - 342.0).abs() < 0.1, "to the edge");
+        let four = spread(&seven[..4], 344.0).unwrap();
+        assert!(four.iter().all(|s| s.1 == 85.0), "equal when there is room");
+        assert!(spread(&[seven.as_slice(), &[60.0]].concat(), 344.0).is_none());
+    }
+
+    #[test]
+    fn a_low_screen_keeps_the_limits_and_the_controls() {
+        let mut s = Snapshot::default();
+        s.anthropic.limits = vec![lim(10.0, None, 0)];
+        s.claude_code.known = true;
+        s.claude_choice = crate::choice::tests::choice();
+        let touch = Touch::default();
+        let height = |room| details_size(&s, ALL, 0, room, &touch).1;
+        let (all, low) = (height(2000.0), height(300.0));
+        assert!(low < all, "{low} {all}");
+        // Without the controls, for a tool that is not there.
+        let mut gone = s.clone();
+        gone.anthropic.status = Status::NotInstalled;
+        let less = details_size(&gone, ALL, 0, 2000.0, &touch).1;
+        assert_eq!(all - less, 2.0 * FIELD + 30.0);
+    }
+
+    #[test]
+    fn the_list_marks_the_choice_and_what_cannot_be_saved() {
+        let mut c = crate::choice::tests::choice();
+        let on = |c: &Choice| -> Vec<bool> { items(c, false).iter().map(|i| i.on).collect() };
+        assert_eq!(on(&c), [true, false, false, false], "the default itself");
+        c.saved.as_mut().unwrap().model = Some("big".into());
+        assert_eq!(on(&c), [false, true, false, false]);
+        let efforts: Vec<bool> = items(&c, true).iter().map(|i| i.enabled).collect();
+        assert_eq!(efforts, [true, true, false]);
+        c.saved = None;
+        assert!(items(&c, false).is_empty());
     }
 }

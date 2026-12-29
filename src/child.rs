@@ -89,6 +89,11 @@ impl JsonChild {
             .is_some_and(|s| writeln!(s, "{v}").and_then(|_| s.flush()).is_ok())
     }
 
+    /// Wait at most this much longer, for answers that are not essential.
+    pub fn hurry(&mut self, left: Duration) {
+        self.deadline = self.deadline.min(Instant::now() + left);
+    }
+
     /// Next message, or `None` on timeout or exit.
     pub fn recv(&mut self) -> Option<Value> {
         self.lines

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::choice::Choice;
+
 /// Values older than this are drawn as stale. Longer than the idle refresh interval.
 pub const STALE_MS: i64 = 20 * 60_000;
 /// Two reset timestamps closer than this describe the same window.
@@ -286,6 +288,8 @@ pub struct Agent {
     /// Sessions working right now.
     pub working: u32,
     pub model: Option<String>,
+    /// Reasoning effort of the newest session, by the tool's own name for it.
+    pub effort: Option<String>,
     pub session: Tokens,
     pub today: Tokens,
     pub context: Option<Context>,
@@ -300,6 +304,8 @@ pub struct Snapshot {
     pub openai: Provider,
     pub claude_code: Agent,
     pub codex: Agent,
+    pub claude_choice: Choice,
+    pub codex_choice: Choice,
 }
 
 #[cfg(test)]

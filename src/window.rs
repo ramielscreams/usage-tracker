@@ -14,23 +14,27 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 use crate::backdrop::Backdrop;
-use crate::engine::{self, Handle, Msg};
+use crate::choice::{Pick, State};
+use crate::engine::{self, Handle, Msg, Which};
 use crate::gfx::{MARGIN, Surface};
 use crate::model::{Provider, Snapshot, Status};
 use crate::settings::{Appearance, Settings, Size};
 use crate::time::now_ms;
-use crate::ui::{self, Icons, Theme, View};
-use crate::{alerts, integration, startup};
+use crate::ui::{self, Hit, Icons, Theme, Touch, View};
+use crate::{alerts, integration, popover, startup};
 
 pub const CLASS: PCWSTR = w!("UsageWidgetWindow");
 const TITLE: PCWSTR = w!("Usage Widget");
@@ -43,6 +47,8 @@ const WM_THEME: u32 = WM_APP + 5;
 
 /// NIN_SELECT | NINF_KEY, a macro the bindings leave out.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+/// In a part of the bindings that nothing else here needs.
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// Outside the state, so that the message is recognised while the state is in use.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -72,6 +78,11 @@ struct App {
     engine: Handle,
     snap: Snapshot,
     details: bool,
+    touch: Touch,
+    /// Height for the card on its screen, in DIPs.
+    room: f32,
+    /// The list that this press of the button closed.
+    closed: Option<Hit>,
     hidden: bool,
     dpi: u32,
     drag: Option<Drag>,
@@ -150,6 +161,7 @@ pub fn run() -> Result<()> {
             snap.clone(),
             settings.claude,
             settings.show().openai(),
+            settings.codex_efforts.clone(),
             move || {
                 let _ = PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
             },
@@ -164,6 +176,9 @@ pub fn run() -> Result<()> {
             engine,
             snap,
             details: false,
+            touch: Touch::default(),
+            room: 0.0,
+            closed: None,
             hidden: false,
             dpi: 96,
             drag: None,
@@ -277,6 +292,13 @@ unsafe extern "system" fn windows_changed(
             with(App::restack_soon);
         }
         return;
+    }
+    // The list has normally closed by itself. It could not if it never got the keyboard.
+    if event == EVENT_SYSTEM_FOREGROUND
+        && let Some(list) = popover::window()
+        && unsafe { GetForegroundWindow() } != list
+    {
+        popover::close();
     }
     // Explorer moves the desktop up to 200 ms after the last of these events.
     if let Some(hwnd) = with(|a| {
@@ -405,13 +427,12 @@ impl App {
     }
 
     fn card(&self) -> (f32, f32) {
-        ui::card_size(
-            &self.snap,
-            self.settings.show(),
-            self.settings.size,
-            self.details,
-            now_ms(),
-        )
+        let (snap, show) = (&self.snap, self.settings.show());
+        if self.details {
+            ui::details_size(snap, show, now_ms(), self.room, &self.touch)
+        } else {
+            ui::card_size(snap, show, self.settings.size, now_ms())
+        }
     }
 
     /// Window size in pixels, including the shadow margin.
@@ -457,6 +478,8 @@ impl App {
             theme,
             icons: &self.icons,
             wallpaper,
+            room: self.room,
+            touch: &self.touch,
             fills: &self.fills,
         };
         let (size, details) = (self.settings.size, self.details);
@@ -510,6 +533,12 @@ impl App {
         }
         self.notify(now);
         self.update_tray(NIM_MODIFY);
+        if self
+            .efforts()
+            .is_some_and(|e| *e != self.settings.codex_efforts)
+        {
+            self.save();
+        }
         if self.card() != old {
             self.place();
         }
@@ -580,11 +609,27 @@ impl App {
                 .filter(|_| cfg!(debug_assertions));
             self.dpi = other.and_then(|d| d.parse().ok()).unwrap_or(dx);
             let work = work_area(monitor);
+            self.room = (work.bottom - work.top) as f32 / self.scale() - 2.0 * EDGE;
             let (w, h) = self.pixel_size();
             let gap = ((EDGE - MARGIN) * self.scale()).round() as i32;
             // First run: top right, where macOS places widgets.
             let (x, y) = saved.unwrap_or((work.right - w - gap, work.top + gap));
-            let (x, y) = clamp(x, y, w, h, &work, gap);
+            let (mut x, y) = clamp(x, y, w, h, &work, gap);
+            // The sibling widget always stays in front of this one, and must not cover the controls.
+            let mut other = RECT::default();
+            if self.details
+                && let Ok(o) = FindWindowW(w!("SystemMonitorWindow"), None)
+                && IsWindowVisible(o).as_bool()
+                && GetWindowRect(o, &mut other).is_ok()
+            {
+                let shadow = (MARGIN * self.scale()).round() as i32;
+                x = beside(x, y, w, h, &other, &work, gap, shadow);
+            }
+            let mut old = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut old);
+            if (old.left, old.top) != (x, y) {
+                self.dismiss_list();
+            }
             let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
     }
@@ -628,10 +673,18 @@ impl App {
         }
     }
 
+    /// An open list belongs to where the card was. Posted, as closing it comes back to this state.
+    fn dismiss_list(&self) {
+        if let Some(list) = popover::window() {
+            let _ = unsafe { PostMessageW(Some(list), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
     fn dpi_changed(&mut self, dpi: u32) {
         if dpi == self.dpi {
             return;
         }
+        self.dismiss_list();
         self.dpi = dpi;
         let (w, h) = self.pixel_size();
         let _ = unsafe {
@@ -772,6 +825,10 @@ impl App {
                 d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
             }
+            let text = match self.details {
+                true => format!("{text}. {}", ui::choices(&self.snap)),
+                false => text,
+            };
             // Screen readers announce the window title.
             let _ = SetWindowTextW(
                 self.hwnd,
@@ -809,7 +866,17 @@ impl App {
         }
     }
 
+    /// The effort last used with each Codex model, once confirmed.
+    fn efforts(&self) -> Option<&BTreeMap<String, String>> {
+        let c = &self.snap.codex_choice;
+        let s = c.saved.as_ref().filter(|_| c.state != State::Pending)?;
+        Some(&s.efforts)
+    }
+
     fn save(&mut self) {
+        if let Some(e) = self.efforts() {
+            self.settings.codex_efforts = e.clone();
+        }
         self.settings.last_anthropic =
             Some(self.snap.anthropic.clone()).filter(|p| !p.limits.is_empty());
         self.settings.last_openai = Some(self.snap.openai.clone()).filter(|p| !p.limits.is_empty());
@@ -899,6 +966,21 @@ fn clamp(x: i32, y: i32, w: i32, h: i32, work: &RECT, gap: i32) -> (i32, i32) {
     )
 }
 
+/// `x`, or the nearest place left or right of `other` where the two do not overlap. Both windows
+/// have an empty edge as wide as `shadow`. Without room on either side it stays.
+fn beside(x: i32, y: i32, w: i32, h: i32, other: &RECT, work: &RECT, gap: i32, shadow: i32) -> i32 {
+    let (l, r) = (other.left + shadow, other.right - shadow);
+    let (t, b) = (other.top + shadow, other.bottom - shadow);
+    if x + w - shadow <= l || x + shadow >= r || y + h - shadow <= t || y + shadow >= b {
+        return x;
+    }
+    [l - w, r]
+        .into_iter()
+        .filter(|v| *v >= work.left + gap && *v + w <= work.right - gap)
+        .min_by_key(|v| (v - x).abs())
+        .unwrap_or(x)
+}
+
 /// A small ring, drawn at the tray's exact size so it needs no image resource.
 fn tray_icon() -> HICON {
     unsafe {
@@ -936,6 +1018,7 @@ fn tray_icon() -> HICON {
 mod cmd {
     pub const REFRESH: u32 = 1;
     pub const HIDE: u32 = 2;
+    pub const DETAILS: u32 = 3;
     pub const SIZE: u32 = 10; // +0..=2
     pub const LOOK: u32 = 20; // +0..=2
     pub const TOPMOST: u32 = 30;
@@ -947,12 +1030,13 @@ mod cmd {
     pub const CHATGPT: u32 = 41;
     pub const CODEX: u32 = 42;
     pub const STATUSLINE: u32 = 43;
+    pub const PICK: u32 = 60; // +0..=3: Claude Code model and effort, Codex model and effort
     pub const DIAG: u32 = 50;
     pub const QUIT: u32 = 51;
 }
 
 fn show_menu(hwnd: HWND, at: POINT) {
-    let Some((s, hidden)) = with(|a| (a.settings.clone(), a.hidden)) else {
+    let Some((s, hidden, details)) = with(|a| (a.settings.clone(), a.hidden, a.details)) else {
         return;
     };
     unsafe {
@@ -970,7 +1054,8 @@ fn show_menu(hwnd: HWND, at: POINT) {
         let line = |m: HMENU| {
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         };
-        let (Ok(m), Ok(size), Ok(look), Ok(integ)) = (
+        let (Ok(m), Ok(size), Ok(look), Ok(integ), Ok(pick)) = (
+            CreatePopupMenu(),
             CreatePopupMenu(),
             CreatePopupMenu(),
             CreatePopupMenu(),
@@ -1010,8 +1095,27 @@ fn show_menu(hwnd: HWND, at: POINT) {
             integration::installed(),
         );
 
+        // The way to the model controls without a mouse.
+        for (i, (t, on)) in [
+            (w!("Claude Code model…"), show.claude),
+            (w!("Claude Code reasoning…"), show.claude),
+            (w!("Codex model…"), show.codex),
+            (w!("Codex reasoning…"), show.codex),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 2 {
+                line(pick);
+            }
+            let state = if on { MF_ENABLED } else { MF_GRAYED };
+            let _ = AppendMenuW(pick, state, (cmd::PICK + i as u32) as usize, t);
+        }
+
         item(m, cmd::REFRESH, w!("Refresh"), false);
         line(m);
+        item(m, cmd::DETAILS, w!("Show details"), details);
+        sub(m, pick, w!("Model and reasoning"));
         sub(m, size, w!("Widget size"));
         sub(m, look, w!("Appearance"));
         line(m);
@@ -1091,6 +1195,17 @@ fn command(hwnd: HWND, id: u32) {
         cmd::QUIT => {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
+        _ if (cmd::PICK..cmd::PICK + 4).contains(&id) => {
+            let i = id - cmd::PICK;
+            let which = [Which::Claude, Which::Codex][i as usize / 2];
+            with(|a| {
+                if a.hidden {
+                    a.set_hidden(false);
+                }
+                a.show_details(true);
+            });
+            open_list(which, i % 2 == 1);
+        }
         _ => {
             with(|a| a.setting(id));
         }
@@ -1121,6 +1236,7 @@ impl App {
         match id {
             cmd::REFRESH => return self.engine.send(Msg::Refresh),
             cmd::HIDE => return self.set_hidden(!self.hidden),
+            cmd::DETAILS => return self.show_details(!self.details),
             cmd::TOPMOST => {
                 self.settings.topmost ^= true;
                 self.restack();
@@ -1152,9 +1268,7 @@ impl App {
             _ if (cmd::SIZE..cmd::SIZE + 3).contains(&id) => {
                 self.settings.size =
                     [Size::Small, Size::Medium, Size::Large][(id - cmd::SIZE) as usize];
-                self.details = false;
-                self.place();
-                self.draw();
+                self.show_details(false);
             }
             _ if (cmd::LOOK..cmd::LOOK + 3).contains(&id) => {
                 self.settings.appearance = [Appearance::Auto, Appearance::Light, Appearance::Dark]
@@ -1164,6 +1278,129 @@ impl App {
             _ => return,
         }
         self.save();
+    }
+}
+
+// Model controls ---------------------------------------------------------------------------------
+
+impl App {
+    fn show_details(&mut self, open: bool) {
+        if open != self.details {
+            self.details = open;
+            self.touch.over = None;
+            if open {
+                self.touch.apps = [w!("claude"), w!("chatgpt")].map(registered);
+            }
+            self.engine.send(Msg::Details(open));
+        }
+        self.place();
+        self.update_tray(NIM_MODIFY);
+        self.draw();
+    }
+
+    /// What is drawn at a position in the window that can be clicked.
+    fn hit(&self, lp: LPARAM) -> Option<Hit> {
+        let dip = |v: isize| (v as u16 as i16) as f32 / self.scale() - MARGIN;
+        let at = self.touch.at(dip(lp.0), dip(lp.0 >> 16));
+        at.filter(|_| self.details).map(|(_, h)| h)
+    }
+
+    fn hover(&mut self, over: Option<Hit>) {
+        if over.is_some() {
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut t) };
+        }
+        if over != self.touch.over {
+            self.touch.over = over;
+            self.draw();
+        }
+    }
+}
+
+/// Whether some program opens links of this kind.
+fn registered(protocol: PCWSTR) -> bool {
+    let name = w!("URL Protocol");
+    unsafe {
+        let r = RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            protocol,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        );
+        r == ERROR_SUCCESS
+    }
+}
+
+/// Outside `with`, as opening and closing windows sends messages.
+fn open_list(which: Which, efforts: bool) {
+    let found = with(|a| {
+        let field = Hit::Models(which);
+        let hits = a.touch.hits.borrow();
+        // Side by side, the efforts have no field of their own.
+        let own = hits.iter().find(|(_, h)| match h {
+            Hit::Efforts(w) | Hit::Effort(w, ..) => efforts && *w == which,
+            _ => false,
+        });
+        let (r, _) = own.or_else(|| hits.iter().find(|(_, h)| *h == field))?;
+        let (mut at, s) = (RECT::default(), a.scale());
+        let _ = unsafe { GetWindowRect(a.hwnd, &mut at) };
+        let px = |v: f32, origin: i32| origin + ((v + MARGIN) * s).round() as i32;
+        let (card, _) = a.card();
+        let anchor = RECT {
+            left: px(r.left, at.left),
+            top: px(r.top, at.top),
+            right: px(card - 18.0, at.left),
+            bottom: px(r.bottom, at.top),
+        };
+        let choice = match which {
+            Which::Claude => &a.snap.claude_choice,
+            Which::Codex => &a.snap.codex_choice,
+        };
+        Some((choice.clone(), a.surface.kit.clone(), a.theme(), s, anchor))
+    });
+    if let Some((choice, kit, theme, scale, anchor)) = found.flatten() {
+        popover::open(which, efforts, &choice, kit, theme, scale, anchor);
+        with(|a| {
+            let field = if efforts { Hit::Efforts } else { Hit::Models };
+            a.touch.open = popover::is_open().then(|| field(which));
+            a.draw();
+        });
+    }
+}
+
+pub fn list_closed() {
+    with(|a| {
+        a.closed = a.touch.open.take();
+        a.draw();
+    });
+}
+
+pub fn choose(which: Which, pick: Pick) {
+    with(|a| a.engine.send(Msg::Choose(which, pick)));
+}
+
+fn clicked(hit: Hit) {
+    match hit {
+        Hit::Models(w) => open_list(w, false),
+        Hit::Efforts(w) => open_list(w, true),
+        Hit::Effort(w, model, e) => choose(w, Pick::Effort(model, e)),
+        Hit::Undo(w) => choose(w, Pick::Undo),
+        Hit::Defaults(w) => choose(w, Pick::Defaults),
+        Hit::App(w) => {
+            let link = match w {
+                Which::Claude => w!("claude://claude.ai/new"),
+                Which::Codex => w!("chatgpt://"),
+            };
+            unsafe { ShellExecuteW(None, w!("open"), link, None, None, SW_SHOWNORMAL) };
+        }
     }
 }
 
@@ -1242,6 +1479,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONDOWN => {
+                with(|a| a.closed = None);
+                popover::close();
                 let mut r = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut r);
                 SetCapture(hwnd);
@@ -1253,11 +1492,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     })
                 });
             }
-            WM_MOUSEMOVE => drop(with(|a| a.drag_to(cursor()))),
+            WM_MOUSEMOVE => drop(with(|a| {
+                if a.drag.is_some() {
+                    a.drag_to(cursor());
+                } else {
+                    a.hover(a.hit(lp));
+                }
+            })),
+            WM_MOUSELEAVE => drop(with(|a| a.hover(None))),
             WM_LBUTTONUP => {
                 // Taken first: releasing the capture sends WM_CAPTURECHANGED, which cancels a drag.
                 let drag = with(|a| a.drag.take()).flatten();
                 let _ = ReleaseCapture();
+                // A click that closed a list does nothing else, unless it is on another control.
+                let (hit, closed) = with(|a| (a.hit(lp), a.closed.take())).unwrap_or_default();
+                if drag.as_ref().is_some_and(|d| !d.moved) && (hit.is_some() || closed.is_some()) {
+                    if hit != closed
+                        && let Some(h) = hit
+                    {
+                        clicked(h);
+                    }
+                    return LRESULT(0);
+                }
                 with(|a| {
                     let Some(d) = drag else { return };
                     if d.moved {
@@ -1267,9 +1523,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         a.save();
                         a.restack(); // Another screen can have a desktop of its own.
                     } else {
-                        a.details ^= true;
-                        a.place();
-                        a.draw();
+                        a.show_details(!a.details);
                     }
                 });
             }
@@ -1340,6 +1594,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ENDSESSION if wp.0 != 0 => drop(with(App::save)),
             WM_DESTROY => {
+                popover::close(); // Its drawing objects must go before the thread does.
                 with(|a| {
                     a.save();
                     a.engine.send(Msg::Quit);
@@ -1377,6 +1632,24 @@ mod tests {
         // A borderless game, and a maximised program.
         assert!(!looks_like_desktop(popup, ex(0)));
         assert!(!looks_like_desktop(WINDOW_STYLE(0x15CF_0000), ex(0x100)));
+    }
+
+    #[test]
+    fn the_open_card_steps_aside_for_the_sibling() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = rect(0, 0, 1920, 1200);
+        let at = |x, other| beside(x, 420, 404, 780, &other, &work, 0, 12);
+        // As found on the desktop: the monitor above the closed card, at the right edge.
+        assert_eq!(at(1516, rect(1516, 528, 1920, 724)), 1516 + 12 - 404);
+        assert_eq!(at(20, rect(0, 528, 404, 724)), 392, "to the right");
+        assert_eq!(at(1516, rect(1000, 528, 1404, 724)), 1516, "no overlap");
+        assert_eq!(at(1516, rect(1516, 100, 1920, 400)), 1516, "above it");
+        assert_eq!(at(700, rect(100, 528, 1800, 724)), 700, "no room");
     }
 
     #[test]

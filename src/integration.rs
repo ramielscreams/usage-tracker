@@ -20,15 +20,46 @@ const FLAG: &str = "--statusline";
 /// Tags the WM_COPYDATA payload.
 pub const COPYDATA_ID: usize = 0x5557_534C;
 
-fn settings_path() -> PathBuf {
+pub fn settings_path() -> PathBuf {
     crate::claude::config_dir().join("settings.json")
 }
 fn backup_path() -> PathBuf {
     data_dir().join("claude-statusline-backup.json")
 }
 
+/// Claude Code's own lock on its settings: a folder beside the file, for the short time of a change.
+pub struct Lock(Option<PathBuf>);
+
+impl Lock {
+    pub fn take(settings: &Path) -> Lock {
+        if let Some(d) = settings.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let dir = settings.with_extension("json.lock");
+        for _ in 0..20 {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Lock(Some(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        // Left behind by a crash. Claude Code goes on after a while too.
+        Lock(None)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(d) = &self.0 {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
 /// The settings, and the bytes they were read from.
-fn read_settings(path: &Path) -> Result<(Map<String, Value>, Vec<u8>), String> {
+pub fn read_settings(path: &Path) -> Result<(Map<String, Value>, Vec<u8>), String> {
     match std::fs::read(path) {
         Ok(b) => match serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)) {
             Ok(Value::Object(o)) => Ok((o, b)),
@@ -42,7 +73,7 @@ fn read_settings(path: &Path) -> Result<(Map<String, Value>, Vec<u8>), String> {
     }
 }
 
-fn write_settings(path: &Path, s: &Map<String, Value>, read: &[u8]) -> Result<(), String> {
+pub fn write_settings(path: &Path, s: &Map<String, Value>, read: &[u8]) -> Result<(), String> {
     // Write through a symbolic link instead of replacing it, for settings kept in a dotfiles folder.
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let mut b = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
@@ -97,6 +128,7 @@ pub fn install() -> Result<(), String> {
 }
 
 fn install_at(path: &Path, backup: &Path, exe: &str, bash: bool) -> Result<(), String> {
+    let _lock = Lock::take(path);
     let (mut s, read) = read_settings(path)?;
     let current = s.get("statusLine").cloned();
     if is_ours(current.as_ref()) {
@@ -140,6 +172,7 @@ pub fn uninstall() -> Result<(), String> {
 }
 
 fn uninstall_at(path: &Path, backup: &Path) -> Result<(), String> {
+    let _lock = Lock::take(path);
     let (mut s, read) = read_settings(path)?;
     if !is_ours(s.get("statusLine")) {
         // Removed or replaced by the user since; their choice stands.
@@ -260,6 +293,10 @@ mod tests {
         s["statusLine"]["padding"] = json!(2);
         s.insert("model".into(), json!("opus"));
         write_settings(&f, &s, &stale).unwrap();
+        let lock = Lock::take(&f);
+        assert!(d.join("settings.json.lock").is_dir());
+        drop(lock);
+        assert!(!d.join("settings.json.lock").exists());
         // What was read before that edit may no longer be written back over it.
         assert!(write_settings(&f, &s, &stale).is_err());
         uninstall_at(&f, &b).unwrap();

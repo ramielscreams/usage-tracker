@@ -61,6 +61,8 @@ pub struct Settings {
     /// Top-left corner in physical screen pixels.
     pub position: Option<(i32, i32)>,
     pub alerted: BTreeMap<String, Alerted>,
+    /// Codex has one effort for all models, so the one last used with each is kept here.
+    pub codex_efforts: BTreeMap<String, String>,
     pub last_anthropic: Option<Provider>,
     pub last_openai: Option<Provider>,
 }
@@ -79,6 +81,7 @@ impl Default for Settings {
             codex: true,
             position: None,
             alerted: BTreeMap::new(),
+            codex_efforts: BTreeMap::new(),
             last_anthropic: None,
             last_openai: None,
         }
