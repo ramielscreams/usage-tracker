@@ -34,6 +34,7 @@ $env:NVIDIA_API_KEY = $key; $nv.Log.Clear(); Launch; $t = Wait-For 'NVIDIA: use 
 Start-Sleep 1; $log = Asked; Check 'five requests' ($log.Count -eq 5); Check 'the key goes to the account and function services only' (@($log | Where-Object { $_ -like '*with key' -and $_ -notmatch ' /api\.(ngc|nvcf)\.nvidia\.com/' }).Count -eq 0 -and @($log -like '*with key').Count -eq 3)
 Check 'nothing runs a model, no key in an address' (-not ($log -match 'completions|embeddings|pexec|invoke') -and -not ($log -match 'nvapi') -and @($log -like 'POST*').Count -eq 1)
 
+Start-Sleep 2 # The widget settles its place 1.5 s after the start, which is not idling.
 $io0 = New-Object N+IO; $io1 = New-Object N+IO; $p.Refresh(); $c0 = $p.TotalProcessorTime.TotalMilliseconds; [void][N]::GetProcessIoCounters($p.Handle, [ref]$io0)
 Start-Sleep 10; $p.Refresh(); [void][N]::GetProcessIoCounters($p.Handle, [ref]$io1); $cpu = $p.TotalProcessorTime.TotalMilliseconds - $c0
 Check 'idle: next to no processor time, nothing written or asked' ($cpu -le 50 -and $io1.WB -eq $io0.WB -and (Asked).Count -eq 5) ("({0:N0} ms in 10 s, {1} bytes)" -f $cpu, ($io1.WB - $io0.WB))
