@@ -48,7 +48,7 @@ $g.FillRectangle((New-Object Drawing.Drawing2D.LinearGradientBrush $form.ClientR
 foreach ($e in @(@(250,60,260,120,190,220),@(40,200,220,250,200,120),@(330,280,240,150,90,190))) { $g.FillEllipse((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb($e[3],$e[4],$e[5]))), $e[0], $e[1], $e[2], $e[2]) }
 $g.Dispose(); $bg.Save("$Data\backdrop.png"); $env:USAGE_WIDGET_WALLPAPER = "$Data\backdrop.png"
 # Only the corner used for captures is covered, so the rest of the screen stays usable.
-$form.BackgroundImageLayout = 'None'; $form.BackgroundImage = $bg; $form.Size = New-Object Drawing.Size 640, 700; $form.Show()
+$form.BackgroundImageLayout = 'None'; $form.BackgroundImage = $bg; $form.Size = New-Object Drawing.Size 760, 800; $form.Show()
 $pad = 28; $first = $true
 foreach ($s in $Sizes) { foreach ($t in $Themes) {
   $f = "$Data\settings.json"; $j = if (Test-Path $f) { Get-Content $f -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
