@@ -20,7 +20,7 @@ if ($Uninstall) {
   }
   Remove-Item $link, "$dir\usage-widget.exe", "$dir\install.ps1", "$dir\LICENSES.txt" -Force -ErrorAction SilentlyContinue
   Remove-Item $dir -ErrorAction SilentlyContinue; Remove-Item $key -ErrorAction SilentlyContinue
-  Remove-Item "$env:LOCALAPPDATA\UsageWidget\settings.json", "$env:LOCALAPPDATA\UsageWidget\nvidia-models.json" -ErrorAction SilentlyContinue; Remove-Item "$env:LOCALAPPDATA\UsageWidget" -ErrorAction SilentlyContinue
+  Remove-Item "$env:LOCALAPPDATA\UsageWidget\settings.json" -ErrorAction SilentlyContinue; Remove-Item "$env:LOCALAPPDATA\UsageWidget" -ErrorAction SilentlyContinue
   'Usage Widget was removed.'; return
 }
 $source = "$PSScriptRoot\usage-widget.exe"; if (-not (Test-Path $source)) { throw 'usage-widget.exe must be next to this script.' }
