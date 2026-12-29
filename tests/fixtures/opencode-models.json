@@ -1,0 +1,113 @@
+{
+ "other": {
+  "id": "other",
+  "models": {
+   "x": {
+    "name": "X",
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 1,
+     "output": 65536
+    },
+    "reasoning": false
+   }
+  }
+ },
+ "nvidia": {
+  "id": "nvidia",
+  "models": {
+   "nvidia/nemotron-3-ultra-550b-a55b": {
+    "name": "Nemotron 3 Ultra 550B A55B",
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 1000000,
+     "output": 65536
+    },
+    "reasoning": true
+   },
+   "nvidia/synthetic-video-detector": {
+    "name": "synthetic-video-detector",
+    "modalities": {
+     "input": [
+      "video"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 0,
+     "output": 0
+    },
+    "reasoning": false
+   },
+   "black-forest-labs/flux_2-klein-4b": {
+    "name": "FLUX.2 Klein 4B",
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "image"
+     ]
+    },
+    "limit": {
+     "context": 0,
+     "output": 0
+    },
+    "reasoning": false
+   }
+  }
+ },
+ "opencode": {
+  "id": "opencode",
+  "models": {
+   "nemotron-3-ultra-free": {
+    "name": "Nemotron 3 Ultra Free",
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 1000000,
+     "output": 65536
+    },
+    "reasoning": true
+   },
+   "gpt-5-nano": {
+    "name": "GPT-5 Nano",
+    "modalities": {
+     "input": [
+      "text"
+     ],
+     "output": [
+      "text"
+     ]
+    },
+    "limit": {
+     "context": 400000,
+     "output": 65536
+    },
+    "reasoning": true
+   }
+  }
+ }
+}

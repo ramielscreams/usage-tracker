@@ -1,7 +1,7 @@
 //! Product icons taken at run time from the apps installed on this PC. None are shipped.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::SIZE;
@@ -11,6 +11,9 @@ use windows::Win32::Storage::Packaging::Appx::{
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, PrivateExtractIconsW,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
@@ -26,6 +29,36 @@ pub fn load() -> Icons {
         claude: app_icon("Claude_pzs8sxrjxfjjc", "Claude").or_else(claude_exe),
         openai: app_icon("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0", "ChatGPT")
             .or_else(|| app_icon("OpenAI.Codex_2p2nqsd0c76g0", "App")),
+        nvidia: exe_icon(r"NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe"),
+    }
+}
+
+/// The icon inside a program file below Program Files, without the Shell.
+fn exe_icon(path: &str) -> Option<Pixels> {
+    let file = PathBuf::from(std::env::var_os("ProgramFiles")?).join(path);
+    let mut name = [0u16; 260];
+    let wide: Vec<u16> = file.as_os_str().encode_wide().collect();
+    name.get_mut(..wide.len())?.copy_from_slice(&wide);
+    unsafe {
+        let mut icon = [HICON::default()];
+        let n = PrivateExtractIconsW(&name, 0, SIZE_PX, SIZE_PX, Some(&mut icon), None, 0);
+        if n == 0 || icon[0].is_invalid() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let ok = GetIconInfo(icon[0], &mut info).is_ok();
+        let _ = DestroyIcon(icon[0]);
+        let px = pixels(info.hbmColor).filter(|_| ok);
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        let mut px = px?;
+        for p in px.bgra.as_chunks_mut::<4>().0 {
+            let a = p[3] as u16;
+            p[..3]
+                .iter_mut()
+                .for_each(|c| *c = (*c as u16 * a / 255) as u8);
+        }
+        Some(px)
     }
 }
 

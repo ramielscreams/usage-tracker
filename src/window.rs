@@ -18,7 +18,7 @@ use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
@@ -26,11 +26,12 @@ use windows::core::*;
 use crate::backdrop::Backdrop;
 use crate::engine::{self, Handle, Msg};
 use crate::gfx::{MARGIN, Surface};
-use crate::model::{Provider, Snapshot, Status};
+use crate::model::{Nvidia, Provider, Snapshot, Status};
+use crate::nvidia::{Model, kind};
 use crate::settings::{Appearance, Settings, Size};
 use crate::time::now_ms;
-use crate::ui::{self, Icons, Theme, View};
-use crate::{alerts, integration, startup};
+use crate::ui::{self, Action, Browse, Icons, Page, Theme, View};
+use crate::{alerts, integration, panel, startup};
 
 pub const CLASS: PCWSTR = w!("UsageWidgetWindow");
 const TITLE: PCWSTR = w!("Usage Widget");
@@ -71,7 +72,11 @@ struct App {
     settings: Settings,
     engine: Handle,
     snap: Snapshot,
-    details: bool,
+    page: Page,
+    /// What can be clicked in the picture on screen.
+    hits: Vec<(D2D_RECT_F, Action)>,
+    /// Turns of a fine-grained wheel or touchpad not yet used up.
+    wheel: i32,
     hidden: bool,
     dpi: u32,
     drag: Option<Drag>,
@@ -143,10 +148,19 @@ pub fn run() -> Result<()> {
         let snap = Snapshot {
             anthropic: restore(settings.claude, &settings.last_anthropic),
             openai: restore(settings.codex, &settings.last_openai),
+            nvidia: Nvidia {
+                status: if settings.nvidia {
+                    Status::Starting
+                } else {
+                    Status::Off
+                },
+                ..Default::default()
+            },
             ..Default::default()
         };
         let target = hwnd.0 as usize;
-        let engine = engine::start(snap.clone(), settings.claude, settings.codex, move || {
+        let (claude, codex, nvidia) = (settings.claude, settings.codex, settings.nvidia);
+        let engine = engine::start(snap.clone(), claude, codex, nvidia, move || {
             let _ = PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
         });
         let fills = ui::targets(&snap, now_ms());
@@ -158,7 +172,9 @@ pub fn run() -> Result<()> {
             settings,
             engine,
             snap,
-            details: false,
+            page: Page::Main,
+            hits: vec![],
+            wheel: 0,
             hidden: false,
             dpi: 96,
             drag: None,
@@ -399,8 +415,23 @@ impl App {
         on.as_bool() && !self.hidden && !self.display_off
     }
 
+    /// `wallpaper` is added by `draw`.
+    fn view(&self, now: i64, theme: Theme) -> View<'_> {
+        View {
+            snap: &self.snap,
+            now,
+            theme,
+            icons: &self.icons,
+            wallpaper: None,
+            fills: &self.fills,
+            favourites: &self.settings.favourites,
+            hits: Default::default(),
+        }
+    }
+
     fn card(&self) -> (f32, f32) {
-        ui::card_size(&self.snap, self.settings.size, self.details, now_ms())
+        self.view(now_ms(), Theme::new(true, false, false))
+            .card_size(self.settings.size, &self.page)
     }
 
     /// Window size in pixels, including the shadow margin.
@@ -439,6 +470,7 @@ impl App {
             };
             (&b.image, area)
         });
+        // Built here, because `surface` is borrowed at the same time.
         let view = View {
             snap: &self.snap,
             now,
@@ -446,14 +478,17 @@ impl App {
             icons: &self.icons,
             wallpaper,
             fills: &self.fills,
+            favourites: &self.settings.favourites,
+            hits: Default::default(),
         };
-        let (size, details) = (self.settings.size, self.details);
+        let (size, page) = (self.settings.size, &self.page);
         if let Err(e) = self
             .surface
-            .draw(self.hwnd, w, h, scale, |c| view.draw(c, size, details))
+            .draw(self.hwnd, w, h, scale, |c| view.draw(c, size, page))
         {
             crate::debug(format_args!("draw: {e}"));
         }
+        self.hits = view.hits.into_inner();
         if self.from.is_none() && self.drag.is_none() {
             self.surface.release();
         }
@@ -778,6 +813,16 @@ impl App {
             &mut self.settings.alerted,
             now,
         ));
+        let mut seen = std::mem::take(&mut self.settings.alerted);
+        let view = self.view(now, Theme::new(true, false, false));
+        let name = |m: &_| view.model_name(m);
+        all.extend(alerts::check_nvidia(
+            &self.snap.nvidia,
+            name,
+            &mut seen,
+            now,
+        ));
+        self.settings.alerted = seen;
         if self.settings.notifications {
             for a in all {
                 let mut d = self.tray();
@@ -832,14 +877,34 @@ impl App {
                 );
             }
         }
+        let n = &self.snap.nvidia;
+        let _ = writeln!(
+            s,
+            "\nNVIDIA: {:?}, counted from OpenCode's records on this PC; NVIDIA reports no limits",
+            n.status
+        );
+        for m in n.models.iter().take(6) {
+            let u = &m.spans[2];
+            let _ = writeln!(
+                s,
+                "  {:?} {}: {} requests, {} failed, {} tokens in 30 days, last problem {}",
+                m.host,
+                m.id,
+                u.requests,
+                u.failed,
+                u.tokens.total(),
+                m.fault.map_or("none", |f| f.1.label())
+            );
+        }
         let path = |p: Option<std::path::PathBuf>| {
             p.map_or("not found".into(), |p| p.display().to_string())
         };
         let _ = write!(
             s,
-            "\nClaude Code: {}\nCodex: {}\nStatus line feed: {}\nData folder: {}\n\n{}\n\nPress Ctrl+C to copy.",
+            "\nClaude Code: {}\nCodex: {}\nOpenCode database: {}\nStatus line feed: {}\nData folder: {}\n\n{}\n\nPress Ctrl+C to copy.",
             path(crate::claude::find_exe()),
             path(crate::codex::find_exe()),
+            path(Some(crate::opencode::database()).filter(|p| p.is_file())),
             if integration::installed() {
                 "installed"
             } else {
@@ -920,6 +985,7 @@ fn tray_icon() -> HICON {
 mod cmd {
     pub const REFRESH: u32 = 1;
     pub const HIDE: u32 = 2;
+    pub const MODELS: u32 = 3;
     pub const SIZE: u32 = 10; // +0..=2
     pub const LOOK: u32 = 20; // +0..=2
     pub const TOPMOST: u32 = 30;
@@ -930,6 +996,7 @@ mod cmd {
     pub const CLAUDE: u32 = 40;
     pub const CODEX: u32 = 41;
     pub const STATUSLINE: u32 = 42;
+    pub const NVIDIA: u32 = 43;
     pub const DIAG: u32 = 50;
     pub const QUIT: u32 = 51;
 }
@@ -988,6 +1055,12 @@ fn show_menu(hwnd: HWND, at: POINT) {
             w!("Read ChatGPT and Codex usage"),
             s.codex,
         );
+        item(
+            integ,
+            cmd::NVIDIA,
+            w!("Read NVIDIA usage from OpenCode"),
+            s.nvidia,
+        );
         line(integ);
         item(
             integ,
@@ -997,6 +1070,7 @@ fn show_menu(hwnd: HWND, at: POINT) {
         );
 
         item(m, cmd::REFRESH, w!("Refresh"), false);
+        item(m, cmd::MODELS, w!("NVIDIA models"), false);
         line(m);
         sub(m, size, w!("Widget size"));
         sub(m, look, w!("Appearance"));
@@ -1074,6 +1148,15 @@ fn command(hwnd: HWND, id: u32) {
                 message(&format!("Could not change startup: {e}"), MB_ICONWARNING);
             }
         }
+        cmd::MODELS => {
+            with(|a| {
+                if a.hidden {
+                    a.set_hidden(false);
+                }
+                a.act(Action::Models);
+            });
+            choose(hwnd, Action::Search); // Ready to type: the way in without a mouse.
+        }
         cmd::QUIT => {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
@@ -1117,23 +1200,22 @@ impl App {
                 self.apply_styles();
             }
             cmd::NOTIFY => self.settings.notifications ^= true,
-            cmd::CLAUDE | cmd::CODEX => {
-                if id == cmd::CLAUDE {
-                    self.settings.claude ^= true
-                } else {
-                    self.settings.codex ^= true
+            cmd::CLAUDE | cmd::CODEX | cmd::NVIDIA => {
+                match id {
+                    cmd::CLAUDE => self.settings.claude ^= true,
+                    cmd::CODEX => self.settings.codex ^= true,
+                    _ => self.settings.nvidia ^= true,
                 }
                 self.engine.send(Msg::Enabled {
                     claude: self.settings.claude,
                     codex: self.settings.codex,
+                    nvidia: self.settings.nvidia,
                 });
             }
             _ if (cmd::SIZE..cmd::SIZE + 3).contains(&id) => {
                 self.settings.size =
                     [Size::Small, Size::Medium, Size::Large][(id - cmd::SIZE) as usize];
-                self.details = false;
-                self.place();
-                self.draw();
+                self.show(Page::Main);
             }
             _ if (cmd::LOOK..cmd::LOOK + 3).contains(&id) => {
                 self.settings.appearance = [Appearance::Auto, Appearance::Light, Appearance::Dark]
@@ -1143,6 +1225,217 @@ impl App {
             _ => return,
         }
         self.save();
+    }
+}
+
+// Pages ------------------------------------------------------------------------------------------
+
+/// Runs a click that may open a menu, so the state is not held here.
+fn choose(hwnd: HWND, action: Action) {
+    let filter = |browse: fn(&mut Browse) -> &mut Option<String>, of: fn(&Model) -> &str| {
+        let Some((names, now)) = with(|a| {
+            let now = a.browse().and_then(|b| browse(b).clone());
+            (panel::choices(&a.snap.nvidia, of), now)
+        }) else {
+            return;
+        };
+        let on = now.and_then(|n| names.iter().position(|x| *x == n));
+        if let Some(i) = pick(hwnd, &names, on) {
+            with(|a| {
+                if let Some(b) = a.browse() {
+                    *browse(b) = i.map(|i| names[i].clone());
+                    b.scroll = 0;
+                }
+                a.draw();
+            });
+        }
+    };
+    match action {
+        Action::Developer => filter(|b| &mut b.developer, Model::developer),
+        Action::Family => filter(|b| &mut b.family, Model::family),
+        Action::Kind => {
+            let names = kind::ALL.map(|k| k.1.to_string());
+            let now = with(|a| a.browse().map(|b| b.kind)).flatten();
+            let on = kind::ALL.iter().position(|k| Some(k.0) == now);
+            if let Some(i) = pick(hwnd, &names, on) {
+                with(|a| {
+                    if let Some(b) = a.browse() {
+                        (b.kind, b.scroll) = (i.map_or(0, |i| kind::ALL[i].0), 0);
+                    }
+                    a.draw();
+                });
+            }
+        }
+        Action::Search => {
+            // The widget never takes the keyboard by itself. A click on the field asks for it.
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+            with(|a| {
+                if let Some(b) = a.browse() {
+                    b.typing = true;
+                }
+                a.draw();
+            });
+        }
+        other => {
+            with(|a| a.act(other));
+        }
+    }
+}
+
+/// A menu to choose one name or "All" from. `None` when it was closed without a choice.
+fn pick(hwnd: HWND, names: &[String], on: Option<usize>) -> Option<Option<usize>> {
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        let add = |id: usize, text: &str, on: bool| {
+            let check = if on { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(m, check, id, &HSTRING::from(text));
+        };
+        add(1, "All", on.is_none());
+        for (i, n) in names.iter().enumerate() {
+            add(i + 2, n, on == Some(i));
+        }
+        let previous = GetForegroundWindow();
+        let _ = SetForegroundWindow(hwnd);
+        let at = cursor();
+        let flags = (TPM_RETURNCMD | TPM_NONOTIFY).0;
+        let id = TrackPopupMenuEx(m, flags, at.x, at.y, hwnd, None).0;
+        let _ = DestroyMenu(m);
+        if !previous.is_invalid() && previous != hwnd {
+            let _ = SetForegroundWindow(previous);
+        }
+        with(|a| a.restack());
+        (id > 0).then(|| (id as usize).checked_sub(2))
+    }
+}
+
+impl App {
+    fn show(&mut self, page: Page) {
+        self.page = page;
+        self.place();
+        self.draw();
+    }
+
+    fn browse(&mut self) -> Option<&mut Browse> {
+        match &mut self.page {
+            Page::Models(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// A click at a place in the window. Returns what `choose` should do about it.
+    fn clicked(&mut self, at: LPARAM) -> Option<Action> {
+        let dip = |v: i32| v as i16 as f32 / self.scale() - MARGIN;
+        let (x, y) = (dip(at.0 as i32), dip((at.0 >> 16) as i32));
+        let hit = |r: &D2D_RECT_F| r.left <= x && x < r.right && r.top <= y && y < r.bottom;
+        let found = self.hits.iter().rev().find(|(r, _)| hit(r));
+        if let Some((_, a)) = found {
+            return Some(a.clone());
+        }
+        match self.page {
+            Page::Main => self.show(Page::Details),
+            Page::Models(_) => {} // A near miss should not close the list.
+            _ => self.show(Page::Main),
+        }
+        None
+    }
+
+    fn act(&mut self, action: Action) {
+        match action {
+            Action::Back => return self.show(Page::Main),
+            Action::Nvidia => return self.show(Page::Nvidia),
+            Action::Models => {
+                if self.browse().is_none() {
+                    self.show(Page::Models(Browse::default()));
+                }
+                return;
+            }
+            Action::Star(id) => {
+                let all = &mut self.settings.favourites;
+                match all.iter().position(|f| *f == id) {
+                    Some(i) => drop(all.remove(i)),
+                    None => all.push(id),
+                }
+                self.save();
+            }
+            Action::Open(id) => {
+                let Page::Models(b) = &self.page else { return };
+                let list = panel::entries(&self.snap.nvidia, &self.settings.favourites, b);
+                let at = list.iter().position(|m| m.id == id).unwrap_or(0);
+                let Some(b) = self.browse() else { return };
+                let same = b.open.as_ref() == Some(&id);
+                b.open = (!same).then_some(id);
+                if !same {
+                    b.scroll = b.scroll.max(at.saturating_sub(3)); // Room for its details.
+                }
+            }
+            _ => {
+                let Some(b) = self.browse() else { return };
+                match action {
+                    Action::Clear => b.query.clear(),
+                    Action::Favourites => b.favourites ^= true,
+                    _ => {}
+                }
+                b.scroll = 0;
+            }
+        }
+        self.draw();
+    }
+
+    fn scroll(&mut self, by: isize) {
+        let Page::Models(b) = &self.page else { return };
+        let n = panel::entries(&self.snap.nvidia, &self.settings.favourites, b).len();
+        // The last screenful stays full. An opened model takes the place of four more.
+        let rows = panel::FULL - if b.open.is_some() { 4 } else { 0 };
+        let max = n.saturating_sub(rows);
+        let to = b.scroll.saturating_add_signed(by).min(max);
+        if to != b.scroll
+            && let Some(b) = self.browse()
+        {
+            b.scroll = to;
+            self.draw();
+        }
+    }
+
+    fn wheel(&mut self, wp: WPARAM) {
+        self.wheel += (wp.0 >> 16) as i16 as i32;
+        let steps = self.wheel / 40; // Three models a notch.
+        self.wheel -= steps * 40;
+        if steps != 0 {
+            self.scroll(-steps as isize);
+        }
+    }
+
+    fn typed(&mut self, c: u32) {
+        let Some(b) = self.browse().filter(|b| b.typing) else {
+            return;
+        };
+        match char::from_u32(c) {
+            Some('\u{8}') => drop(b.query.pop()),
+            Some(c) if !c.is_control() && b.query.len() < 60 => b.query.push(c),
+            _ => return,
+        }
+        b.scroll = 0;
+        self.draw();
+    }
+
+    fn key(&mut self, k: VIRTUAL_KEY) {
+        let page = panel::FULL as isize;
+        match k {
+            VK_ESCAPE => match self.browse() {
+                Some(b) if !b.query.is_empty() => self.act(Action::Clear),
+                _ => self.act(Action::Back),
+            },
+            VK_DOWN => self.scroll(1),
+            VK_UP => self.scroll(-1),
+            VK_NEXT => self.scroll(page),
+            VK_PRIOR => self.scroll(-page),
+            VK_HOME => self.scroll(isize::MIN),
+            VK_END => self.scroll(isize::MAX),
+            _ => {}
+        }
     }
 }
 
@@ -1237,21 +1530,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // Taken first: releasing the capture sends WM_CAPTURECHANGED, which cancels a drag.
                 let drag = with(|a| a.drag.take()).flatten();
                 let _ = ReleaseCapture();
-                with(|a| {
-                    let Some(d) = drag else { return };
+                let chosen = with(|a| {
+                    let d = drag?;
                     if d.moved {
                         let mut r = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut r);
                         a.settings.position = Some((r.left, r.top));
                         a.save();
                         a.restack(); // Another screen can have a desktop of its own.
-                    } else {
-                        a.details ^= true;
-                        a.place();
-                        a.draw();
+                        return None;
                     }
-                });
+                    Some(a.clicked(lp))
+                })
+                .flatten()
+                .flatten();
+                if let Some(action) = chosen {
+                    choose(hwnd, action);
+                }
             }
+            WM_MOUSEWHEEL => drop(with(|a| a.wheel(wp))),
+            WM_CHAR => drop(with(|a| a.typed(wp.0 as u32))),
+            WM_KEYDOWN => drop(with(|a| a.key(VIRTUAL_KEY(wp.0 as u16)))),
+            WM_KILLFOCUS => drop(with(|a| {
+                if let Page::Models(b) = &mut a.page
+                    && std::mem::take(&mut b.typing)
+                {
+                    a.draw();
+                }
+            })),
             WM_CAPTURECHANGED => drop(with(|a| a.drag.take_if(|_| lp.0 != hwnd.0 as isize))),
             WM_RBUTTONUP => show_menu(hwnd, cursor()),
             WM_TRAY => match lp.0 as u32 & 0xFFFF {

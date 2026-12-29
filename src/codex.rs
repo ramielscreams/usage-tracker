@@ -230,6 +230,7 @@ impl Usage {
             output: self.output_tokens,
             cache_read: self.cached_input_tokens,
             cache_write: 0,
+            reasoning: 0,
         }
     }
 }
@@ -506,7 +507,8 @@ mod tests {
                 input: 120,
                 output: 14,
                 cache_read: 80,
-                cache_write: 0
+                cache_write: 0,
+                reasoning: 0,
             }
         );
         assert_eq!(

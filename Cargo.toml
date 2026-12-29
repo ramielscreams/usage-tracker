@@ -1,8 +1,8 @@
 [package]
 name = "usage-widget"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
-description = "Desktop widget for Claude and ChatGPT subscription allowances"
+description = "Desktop widget for Claude and ChatGPT allowances and NVIDIA model usage"
 license = "MIT"
 repository = "https://github.com/ramielscreams/usage-tracker"
 publish = false

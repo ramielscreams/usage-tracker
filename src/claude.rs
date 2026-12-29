@@ -353,6 +353,7 @@ impl Usage {
             output: self.output_tokens.unwrap_or(0),
             cache_read: self.cache_read_input_tokens.unwrap_or(0),
             cache_write: self.cache_creation_input_tokens.unwrap_or(0),
+            reasoning: 0,
         }
     }
     fn context(&self) -> u64 {
@@ -661,7 +662,8 @@ mod tests {
                 input: 17,
                 output: 10,
                 cache_read: 200,
-                cache_write: 0
+                cache_write: 0,
+                reasoning: 0,
             }
         );
         let a = l.agent();

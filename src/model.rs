@@ -243,23 +243,27 @@ pub struct Tokens {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Only where it is counted apart from `output`, as OpenCode does.
+    pub reasoning: u64,
 }
 
 impl Tokens {
     pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_write
+        self.input + self.output + self.cache_read + self.cache_write + self.reasoning
     }
     pub fn add(&mut self, o: &Tokens) {
         self.input += o.input;
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
+        self.reasoning += o.reasoning;
     }
     pub fn sub(&mut self, o: &Tokens) {
         self.input = self.input.saturating_sub(o.input);
         self.output = self.output.saturating_sub(o.output);
         self.cache_read = self.cache_read.saturating_sub(o.cache_read);
         self.cache_write = self.cache_write.saturating_sub(o.cache_write);
+        self.reasoning = self.reasoning.saturating_sub(o.reasoning);
     }
 }
 
@@ -292,6 +296,112 @@ pub struct Snapshot {
     pub openai: Provider,
     pub claude_code: Agent,
     pub codex: Agent,
+    pub nvidia: Nvidia,
+}
+
+/// Who runs the model. The same model on two hosts has two separate limits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Host {
+    /// NVIDIA's API, with the user's own key.
+    #[default]
+    Nvidia,
+    /// NVIDIA models that OpenCode offers itself. No NVIDIA key is involved.
+    OpenCode,
+}
+
+/// Why a request failed, as far as its status code tells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fault {
+    RateLimited,
+    /// Credits or quota used up (402).
+    Quota,
+    /// The key was not accepted (401, 403).
+    Refused,
+    /// This account cannot call the model, or it is gone (404, 410).
+    NotAvailable,
+    Other,
+}
+
+impl Fault {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fault::RateLimited => "Rate limited",
+            Fault::Quota => "Quota used up",
+            Fault::Refused => "Key refused",
+            Fault::NotAvailable => "Not available",
+            Fault::Other => "Failed",
+        }
+    }
+}
+
+/// Requests and tokens over some time, counted from OpenCode's records on this PC.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Use {
+    pub requests: u32,
+    pub ok: u32,
+    pub failed: u32,
+    /// Answers "too many requests", including those a repeated try got past.
+    pub limited: u32,
+    pub tokens: Tokens,
+    /// As recorded by OpenCode, in US dollars.
+    pub cost: f64,
+}
+
+impl Use {
+    pub fn add(&mut self, o: &Use) {
+        self.requests += o.requests;
+        self.ok += o.ok;
+        self.failed += o.failed;
+        self.limited += o.limited;
+        self.tokens.add(&o.tokens);
+        self.cost += o.cost;
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ModelUse {
+    pub host: Host,
+    pub id: String,
+    /// Today, 7 days and 30 days, each including today.
+    pub spans: [Use; 3],
+    pub last: i64,
+    pub last_ok: Option<i64>,
+    /// Set while the newest finished request is a failed one.
+    pub fault: Option<(i64, Fault)>,
+    /// The provider asked to wait until then.
+    pub wait_until: Option<i64>,
+    /// Size of the newest answered conversation, in tokens.
+    pub context: u64,
+}
+
+/// NVIDIA has no allowance that can be read, so this holds counts and never a percentage.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Nvidia {
+    pub status: Status,
+    /// NVIDIA's API only. Today, 7 days, 30 days.
+    pub spans: [Use; 3],
+    /// Bit per hour of today with at least one request.
+    pub hours: u32,
+    /// Requests started and tokens finished within the last 60 seconds.
+    pub minute: (u32, u64),
+    /// Most requests started within any 60 seconds of today.
+    pub busiest: u32,
+    pub working: u32,
+    pub running: u32,
+    pub session: Tokens,
+    /// Newest first, both hosts.
+    pub models: Vec<ModelUse>,
+    pub catalogue: std::sync::Arc<crate::nvidia::Catalogue>,
+}
+
+impl Nvidia {
+    /// The model in use, or used last. The user's own key comes first.
+    pub fn current(&self) -> Option<&ModelUse> {
+        self.models
+            .iter()
+            .find(|m| m.host == Host::Nvidia)
+            .or(self.models.first())
+    }
 }
 
 #[cfg(test)]
