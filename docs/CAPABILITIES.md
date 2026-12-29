@@ -9,7 +9,19 @@ Checked on 22 and 23 December 2026 with Claude Code 2.1.355 and Codex CLI 0.177.
 | Anthropic | Claude and Claude Code | [Anthropic support](https://support.claude.com/en/articles/11145838) |
 | OpenAI | ChatGPT and Codex on Plus, Pro and Business, since December 2026 | [OpenAI help](https://help.openai.com/en/articles/20001625) |
 
-The widget therefore shows two sets of limits, not four. Instant chats in ChatGPT do not count toward the allowance.
+The widget shows three sections, and the last two carry the same figure.
+
+| | ChatGPT section | Codex section |
+|---|---|---|
+| Session and weekly limits | Shared, on Plus, Pro and Business. Otherwise "Not reported" | Yes |
+| Limits for single models | No. OpenAI reports them for Codex | Yes, when there are any |
+| Tokens per day, whole account | Yes, as "Account tokens" | No, so that nothing is counted twice |
+| Tokens, context, sessions on this PC | Not available | Yes |
+
+- **How this was checked** (29 December 2026, Codex CLI 0.177.3, Plus): `account/rateLimits/read` returns one limit, `codex`, with a five-hour and a weekly window. The records of the local sessions name no other. OpenAI's help page says which plans share it.
+- **What counts:** Codex, higher reasoning, advanced models, voice and images. Text chats on Instant do not.
+- **Account tokens** are documented as ChatGPT account activity, without saying which products are in it. On a day of heavy Codex use they were only a little above this PC's Codex records, so they include Codex. The difference is **not** shown as ChatGPT use: it could as well be Codex elsewhere.
+- **Not used:** `account/rateLimits/updated` and `thread/tokenUsage/updated` only reach a program that runs a Codex session itself. The session files carry the same values.
 
 ## Sources
 

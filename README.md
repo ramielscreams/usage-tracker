@@ -1,8 +1,10 @@
 # Usage Widget
 
-A small Windows 11 desktop widget that shows how much of your Claude and ChatGPT allowance is left, and when it resets. It covers Claude, Claude Code, ChatGPT and OpenAI Codex.
+A small Windows 11 desktop widget that shows how much of your Claude, ChatGPT and Codex allowance is left, and when it resets. Claude includes Claude Code.
 
-![Medium, dark](docs/screenshots/medium-dark.png) ![Medium, light](docs/screenshots/medium-light.png)
+![Medium, dark](docs/screenshots/medium-dark.png)
+
+![Medium, light](docs/screenshots/medium-light.png)
 
 - One 1.7 MB executable. No runtime, browser engine or administrator rights needed.
 - Every percentage comes from the provider. Nothing is estimated, and old values are marked.
@@ -32,7 +34,7 @@ For the portable version, turn off *Launch at startup* and *Claude Code status l
 
 | Action | Result |
 |---|---|
-| Click | Show or hide details |
+| Click | Show or hide details of every section |
 | Drag | Move; snaps to screen edges |
 | Right-click, or right-click the tray icon | Menu |
 | Hover over the tray icon | Summary |
@@ -41,14 +43,15 @@ The menu has Refresh, Widget size, Appearance, Always on top, Lock position, Cli
 
 What the display means:
 
+- **The same figure for ChatGPT and Codex:** on Plus, Pro and Business, OpenAI gives both [one shared allowance](https://help.openai.com/en/articles/20001625). Each section shows it, and what is known about that product alone is in its details. On other plans the figure is only shown for Codex.
 - **Colour:** green, then orange, then red as an allowance runs low.
 - **Grey with "As of 14:05":** the last confirmed value. It has not been confirmed since then.
 - **"—" with "Updating":** the window has reset and the new value is not in yet.
-- **Notifications:** at 75%, 90% and 100% used, and when a limit that passed 75% resets. Each appears once per window.
+- **Notifications:** at 75%, 90% and 100% used, and when a limit that passed 75% resets. Each appears once per window, and once for ChatGPT and Codex together.
 
 ## Configure
 
-Everything is in the menu. The choices are saved in `%LOCALAPPDATA%\UsageWidget\settings.json`, together with the last confirmed figures. No password or token is stored.
+Everything is in the menu. *Integration settings* shows or hides Claude, ChatGPT and Codex separately. The choices are saved in `%LOCALAPPDATA%\UsageWidget\settings.json`, together with the last confirmed figures. No password or token is stored.
 
 | Environment variable | Effect |
 |---|---|
@@ -60,7 +63,8 @@ Everything is in the menu. The choices are saved in `%LOCALAPPDATA%\UsageWidget\
 | Product | Shown | Source |
 |---|---|---|
 | Claude, Claude Code | Session and weekly limits, model limits, resets, share per product, tokens on this PC | Installed `claude.exe` (2.1.355 tested) and its session files |
-| ChatGPT, Codex | Session and weekly limits, resets, credits, tokens | Installed `codex.exe` (0.177.3 tested) and its session files |
+| ChatGPT | Session and weekly limits, resets, credits, account tokens per day | Installed `codex.exe` (0.177.3 tested) |
+| Codex | The same limits, model limits, tokens and context on this PC, running sessions | The same reading, and its session files |
 | Claude Code status line | Faster updates, context window, cost estimate | Optional, off by default |
 | Desktops | Explorer, and WacOS (build 72 tested) | [Details](docs/WACOS.md) |
 

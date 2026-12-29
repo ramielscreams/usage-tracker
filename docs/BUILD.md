@@ -41,5 +41,6 @@ Quit the widget first. Each script uses its own data folder.
 |---|---|
 | `tools\stacking.ps1` | Where the widget goes when Explorer or another shell starts, stops or moves its desktop. Uses a private Windows desktop, so nothing on screen moves |
 | `tools\behaviour.ps1 [-ShowDesktop]` | Focus, stacking, click, drag, single instance, messages. Moves the mouse for under a second |
+| `tools\sections.ps1` | ChatGPT and Codex: one reading for both, separate visibility, plans, older settings. Needs the debug build. Under a minute |
 | `tools\bench.ps1` | Size, start-up, CPU, GPU, memory, writes, helper cost, latency. About two minutes |
 | `tools\shots.ps1` | Screenshots over a painted background. Use the debug build for the coloured material |

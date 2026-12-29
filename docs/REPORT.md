@@ -1,6 +1,6 @@
 # Project report
 
-23 December 2026, version 1.0.0. Version 1.0.1 fixes the widget being hidden under WacOS: see [the WacOS report](WACOS.md).
+23 December 2026, version 1.0.0. Version 1.0.1 fixes the widget being hidden under WacOS: see [the WacOS report](WACOS.md). Version 1.3.0 gives Codex its own section: see the end.
 
 ## What was built
 

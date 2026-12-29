@@ -20,6 +20,10 @@ One Rust process with two long-lived threads of its own.
 
 ## Decisions
 
+**Three sections, two sources.** ChatGPT and Codex are separate sections that refer to one OpenAI reading, so there is one `codex.exe` query, one gauge value and one notification. Hiding a section changes only the drawing; the reading stops when both are hidden. All sections go through the same drawing code. ChatGPT gets the general limits, and only on plans that share them; limits for single models and local activity belong to Codex. See [the accounting](CAPABILITIES.md#two-allowances-four-products).
+
+**The Codex logo comes from inside the app.** The installed Codex app shows ChatGPT's icon to Windows and carries the Codex logo in its packed files. The widget reads that one entry once and keeps a copy next to its settings. Like the other icons it is not part of this repository. Without the app, a letter stands in.
+
 **Ask through the installed CLIs.** Anthropic does not allow third-party programs to use subscription sign-ins, so the widget never touches credentials or private endpoints. The CLIs run for one to two seconds, send no prompt, and are ended with the widget.
 
 **Date Claude's answers from its own record.** Claude Code repeats its last answer for about a minute, and for as long as it is offline, without saying so. It rewrites a record in `~/.claude.json` at every real fetch. The widget reads that record after each query: a repeated answer keeps its original time, and one older than 90 seconds counts as a failed read.
