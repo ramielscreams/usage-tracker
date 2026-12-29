@@ -30,7 +30,7 @@ $t = 1..5 | ForEach-Object { Launch; Start-Sleep -Milliseconds 300; Close-It }
 # Idle, real accounts and real session folders. The provider commands it starts are measured too.
 [void](Launch); $kids = @{}; $w = [Diagnostics.Stopwatch]::StartNew()
 while ($w.ElapsedMilliseconds -lt 9000) {
-  if ($w.ElapsedMilliseconds -lt 4000) { foreach ($k in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -Property ProcessId) { if (-not $kids[$k.ProcessId]) { try { $q = [Diagnostics.Process]::GetProcessById($k.ProcessId); [void]$q.Handle; $kids[$k.ProcessId] = @{ P=$q; Name=$q.ProcessName; Peak=0L } } catch {} } } }
+  if ($w.ElapsedMilliseconds -lt 6000) { foreach ($k in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -Property ProcessId) { if (-not $kids[$k.ProcessId]) { try { $q = [Diagnostics.Process]::GetProcessById($k.ProcessId); [void]$q.Handle; $kids[$k.ProcessId] = @{ P=$q; Name=$q.ProcessName; Peak=0L } } catch {} } } }
   foreach ($k in $kids.Values) { if (-not $k.P.HasExited) { try { $k.P.Refresh(); $k.Peak = [math]::Max($k.Peak, $k.P.PrivateMemorySize64) } catch {} } }; Start-Sleep -Milliseconds 40 }
 foreach ($k in $kids.Values) { [void][P]::GetProcessIoCounters($k.P.Handle, [ref]$io0); "read via {0,-10}  {1:N0} ms CPU, {2:N1} s long, peak {3:N0} MB private, {4:N0} KB written" -f $k.Name, $k.P.TotalProcessorTime.TotalMilliseconds, ($k.P.ExitTime - $k.P.StartTime).TotalSeconds, ($k.Peak/1MB), ($io0.WB/1KB) }
 "after first reads    $(Mem)"
@@ -43,7 +43,7 @@ $p.Refresh(); $c1 = $p.TotalProcessorTime.TotalMilliseconds; [void][P]::GetProce
 }
 # Quiet folders: nothing to read, so this is the true idle cost. Then append with the file held open.
 $codex = "$root\codex"; $claude = "$root\claude"; $day = "$codex\sessions\2026\01\01"; [void](New-Item -ItemType Directory -Force $day, "$claude\projects\x", "$claude\sessions")
-$env:CODEX_HOME = $codex; $env:CLAUDE_CONFIG_DIR = $claude
+$env:CODEX_HOME = $codex; $env:CLAUDE_CONFIG_DIR = $claude; $env:XDG_DATA_HOME = $root; $env:XDG_CACHE_HOME = $root
 # Without a codex command on the path the account cannot be read, so session records are the only source.
 $path = $env:PATH; $appdata = $env:APPDATA; $env:PATH = "$env:SystemRoot\System32"; $env:APPDATA = $root
 $file = [IO.File]::Open("$day\rollout.jsonl", 'Create', 'Write', 'ReadWrite'); [void](Launch); Start-Sleep 8; $p.Refresh(); $c0 = $p.TotalProcessorTime.TotalMilliseconds; [void][P]::GetProcessIoCounters($p.Handle, [ref]$io0)
@@ -54,4 +54,4 @@ $lat = foreach ($u in 11, 23, 37, 52, 68) {
   $b = [Text.Encoding]::UTF8.GetBytes($row); $sw = [Diagnostics.Stopwatch]::StartNew(); $file.Write($b, 0, $b.Length); $file.Flush()
   while ([P]::Title($h) -notmatch "session $(100-$u)%" -and $sw.ElapsedMilliseconds -lt 6000) { [Threading.Thread]::Sleep(5) }; $sw.ElapsedMilliseconds; Start-Sleep -Milliseconds 500 }
 "append to display    $($lat -join ', ') ms (file kept open by the writer)"
-$file.Close(); Close-It; $env:PATH = $path; $env:APPDATA = $appdata; Remove-Item Env:CODEX_HOME, Env:CLAUDE_CONFIG_DIR; Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+$file.Close(); Close-It; $env:PATH = $path; $env:APPDATA = $appdata; Remove-Item Env:CODEX_HOME, Env:CLAUDE_CONFIG_DIR, Env:XDG_DATA_HOME, Env:XDG_CACHE_HOME; Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue

@@ -56,7 +56,7 @@ public static class Stack {
   for(int i=0;i<30;i++){ Put(pm,i%2==0?0:1); Pump(15); } Expect("after a burst of moves",A,"WIDGET",E);
   ShowWindowAsync(Widget(),0); Expect("hidden by another program: comes back",A,"WIDGET",E);
   Stop(); DestroyWindow(pm); Start(); Expect("starts without any desktop: shown as an ordinary window","WIDGET",A); Stop();
-  System.IO.File.WriteAllText(data+"\\settings.json","{\"topmost\":true,\"claude\":false,\"codex\":false}"); pm=Make(E,POPUP,TOOL,true); Put(pm,1); Start(); onTop=true; Expect("always on top: over the app","WIDGET",A,E);
+  System.IO.File.WriteAllText(data+"\\settings.json","{\"topmost\":true,\"claude\":false,\"codex\":false,\"nvidia\":false}"); pm=Make(E,POPUP,TOOL,true); Put(pm,1); Start(); onTop=true; Expect("always on top: over the app","WIDGET",A,E);
   Pump(1800); IntPtr menu=Make("TestTopmost",0x94000000,0x08000088,false); Put(menu,-1); Put(app,1); Put(pm,1); Pump(400); Expect("always on top: another program's menu stays in front","TestTopmost","WIDGET",A,E); DestroyWindow(menu); Stop(); DestroyWindow(pm);
   DestroyWindow(app);
  }

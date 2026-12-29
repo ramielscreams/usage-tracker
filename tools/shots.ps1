@@ -1,9 +1,11 @@
 # Screenshots of the running widget over a plain painted backdrop, so nothing else on screen is
 # captured. Uses its own data folder; the user's widget settings are not touched.
 # All figures are invented: stand-ins for the claude and codex commands answer instead of the real ones,
-# and the session logs are samples, so a published picture never shows anyone's account.
+# and the session logs and the OpenCode database are samples, so a published picture never shows anyone's account.
+# Only the lists of models are real: they are public.
 param([string]$Exe = "$PSScriptRoot\..\target\release\usage-widget.exe", [string]$Out = "$PSScriptRoot\..\docs\screenshots",
-      [string[]]$Sizes = @('Small','Medium','Large'), [string[]]$Themes = @('Light','Dark'), [switch]$Details, [int]$FirstWait = 4500,
+      [string[]]$Sizes = @('Small','Medium','Large'), [string[]]$Themes = @('Light','Dark'), [ValidateSet('Main','Details','Nvidia','Models')][string]$Page = 'Main', [int]$FirstWait = 4500,
+      [string]$Search = '', [switch]$Open, [ValidateSet('Refused','Limited','Working','None')][string]$Case = 'Working',
       [string]$Data = "$env:TEMP\usage-widget-shots")
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type @'
@@ -11,8 +13,12 @@ using System; using System.Runtime.InteropServices; using System.Text;
 public static class U {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c,string t);
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr a,int x,int y,int w,int t,uint f);
- [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT r);
+ [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT r); [DllImport("user32.dll")] public static extern int GetDpiForWindow(IntPtr h);
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint m,IntPtr w,IntPtr l);
+ [DllImport("winsqlite3.dll",CharSet=CharSet.Ansi)] static extern int sqlite3_open(string f,out IntPtr db);
+ [DllImport("winsqlite3.dll",CharSet=CharSet.Ansi)] static extern int sqlite3_exec(IntPtr db,string q,IntPtr a,IntPtr b,IntPtr c);
+ [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
+ public static void Sql(string file,string q){ IntPtr db; sqlite3_open(file,out db); int r=sqlite3_exec(db,q,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero); sqlite3_close(db); if(r!=0) throw new Exception("sqlite "+r); }
  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr c);
  public struct RECT { public int L,T,R,B; } }
 '@
@@ -38,6 +44,29 @@ using System; class Sample { static void Main() { string l; while ((l = Console.
 Copy-Item "$bin\claude.exe" "$bin\codex.exe"; $at = $now.AddMinutes(-2).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
 [IO.File]::WriteAllText("$Data\claude\projects\sample\sample.jsonl", '{"type":"assistant","isSidechain":false,"timestamp":"' + $at + '","sessionId":"sample","message":{"id":"m1","model":"claude-opus-5-6","usage":{"input_tokens":120000,"output_tokens":45000,"cache_read_input_tokens":2400000,"cache_creation_input_tokens":0}}}' + "`n" + '{"type":"assistant","isSidechain":false,"timestamp":"' + $at + '","sessionId":"sample","message":{"id":"m2","model":"claude-opus-5-6","usage":{"input_tokens":2000,"output_tokens":900,"cache_read_input_tokens":84000,"cache_creation_input_tokens":0}}}' + "`n")
 [IO.File]::WriteAllText("$logs\rollout-sample.jsonl", '{"timestamp":"' + $at + '","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":640000,"cached_input_tokens":520000,"output_tokens":18000},"last_token_usage":{"input_tokens":64000,"cached_input_tokens":0,"output_tokens":2000},"model_context_window":258400}}}' + "`n")
+# OpenCode: invented requests to a few models over the last weeks.
+$oc = "$Data\share\opencode"; [void](New-Item -ItemType Directory -Force $oc, "$Data\cache\opencode"); $ms = $now.ToUnixTimeMilliseconds(); $rows = New-Object Text.StringBuilder
+[void]$rows.Append('CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INT, time_created INT, time_updated INT, data TEXT); CREATE INDEX t ON session_message(time_created); CREATE TABLE session_v2(id TEXT PRIMARY KEY, time_busy INT, time_idle INT); BEGIN;')
+$rnd = New-Object Random 7; $script:n = 0
+function Request($ago, $model, $in, $out, $extra) {
+  $at = $ms - [long]($ago * 60000); $script:n++; $prov, $id = $model -split ':'
+  $end = if ($extra) { $extra } else { '"time":{"created":' + $at + ',"completed":' + ($at + 9000) + '},"cost":0,"tokens":{"input":' + $in + ',"output":' + $out + ',"reasoning":' + [int]($out / 3) + ',"cache":{"read":' + ($in * 9) + ',"write":0}}' }
+  [void]$rows.Append("INSERT INTO session_message VALUES('m$n','s','assistant',0,$at,$at,'{`"model`":{`"providerID`":`"$prov`",`"id`":`"$id`"},$end}');") }
+$ultra = 'nvidia:nvidia/nemotron-3-ultra-550b-a55b'
+if ($Case -ne 'None') {
+  $minutes = [int]$day.TimeOfDay.TotalMinutes
+  foreach ($i in 1..46) { Request ($rnd.Next(3, [math]::Max(4, [math]::Min($minutes, 420)))) $ultra $rnd.Next(2000, 9000) $rnd.Next(200, 1500) }
+  foreach ($i in 1..120) { Request ($rnd.Next(1500, 40000)) $ultra $rnd.Next(2000, 9000) $rnd.Next(200, 1500) }
+  foreach ($i in 1..38) { Request ($rnd.Next(200, 9000)) 'nvidia:qwen/qwen4-35b-a3b' $rnd.Next(1000, 6000) $rnd.Next(200, 900) }
+  foreach ($i in 1..9) { Request ($rnd.Next(2000, 30000)) 'nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b' $rnd.Next(1000, 6000) $rnd.Next(200, 900) }
+  foreach ($i in 1..6) { Request ($rnd.Next(400, 5000)) 'opencode:nemotron-3-ultra-free' $rnd.Next(1000, 4000) $rnd.Next(200, 900) }
+  $t = $ms - 20000
+  if ($Case -eq 'Working') { Request 0.3 $ultra 0 0 ('"time":{"created":' + $t + '}'); [void]$rows.Append("INSERT INTO session_v2 VALUES('s',$ms,NULL);") }
+  if ($Case -eq 'Refused') { Request 0.3 $ultra 0 0 ('"time":{"created":' + $t + ',"completed":' + $t + '},"error":{"type":"provider.invalid-request","status":404}') }
+  if ($Case -eq 'Limited') { Request 0.3 $ultra 0 0 ('"time":{"created":' + $t + ',"completed":' + $t + '},"error":{"type":"provider.rate-limit","status":429,"retryAfterMs":160000}') } }
+[void]$rows.Append('COMMIT;'); [U]::Sql("$oc\opencode.db", $rows.ToString())
+$models = "$env:USERPROFILE\.cache\opencode\models.json"; if (-not (Test-Path $models)) { $models = "$PSScriptRoot\..\tests\fixtures\opencode-models.json" }
+Copy-Item $models "$Data\cache\opencode\models.json"; $env:XDG_DATA_HOME = "$Data\share"; $env:XDG_CACHE_HOME = "$Data\cache"
 # The widget looks for the commands in the user's profile first, then in APPDATA and on the path.
 $env:USERPROFILE = $Data; $env:APPDATA = $Data; $env:CLAUDE_CONFIG_DIR = "$Data\claude"; $env:CODEX_HOME = "$Data\codex"; $env:PATH = "$bin;$env:SystemRoot\System32"
 
@@ -59,9 +88,14 @@ foreach ($s in $Sizes) { foreach ($t in $Themes) {
   $wait = if ($first) { $FirstWait } else { 3500 }; $first = $false
   $end = (Get-Date).AddMilliseconds($wait); while ((Get-Date) -lt $end) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30 }
   [void][U]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,0x13); Start-Sleep -Milliseconds 150
-  if ($Details) { [void][U]::PostMessageW($h,0x201,[IntPtr]1,[IntPtr]0); [void][U]::PostMessageW($h,0x202,[IntPtr]0,[IntPtr]0); Start-Sleep -Milliseconds 500 }
+  # Places in the card, whose shadow is 12 wide. NVIDIA is the last part of every view.
+  $r = New-Object U+RECT; [void][U]::GetWindowRect($h,[ref]$r); $dpi = [U]::GetDpiForWindow($h) / 96.0
+  function Click($x, $y) { $l = [IntPtr]([int](($x + 12) * $dpi) + ([int](($y + 12) * $dpi) -shl 16)); [void][U]::PostMessageW($h,0x201,[IntPtr]1,$l); [void][U]::PostMessageW($h,0x202,[IntPtr]0,$l); Start-Sleep -Milliseconds 400 }
+  if ($Page -eq 'Details') { Click 0 0 }
+  if ($Page -in 'Nvidia', 'Models') { $x, $y = @{ Small = 90, 145; Medium = 100, 140; Large = 100, 270 }[$s]; Click $x $y }
+  if ($Page -eq 'Models') { Click 300 56; foreach ($c in $Search.ToCharArray()) { if ($c -eq $Search[0]) { Click 100 88 }; [void][U]::PostMessageW($h,0x102,[IntPtr][int]$c,[IntPtr]0) }; if ($Open) { Click 200 162 }; Start-Sleep -Milliseconds 200 }
   $r = New-Object U+RECT; [void][U]::GetWindowRect($h,[ref]$r); $b = New-Object Drawing.Bitmap ($r.R-$r.L+2*$pad), ($r.B-$r.T+2*$pad)
-  $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.L-$pad, $r.T-$pad, 0, 0, $b.Size); $name = "$($s.ToLower())-$($t.ToLower())$(if($Details){'-details'}).png"
+  $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.L-$pad, $r.T-$pad, 0, 0, $b.Size); $name = "$($s.ToLower())-$($t.ToLower())$(if($Page -ne 'Main'){"-$($Page.ToLower())"}).png"
   $b.Save("$out\$name"); $g.Dispose(); $b.Dispose(); "$name $($r.R-$r.L)x$($r.B-$r.T)"
   [void][U]::PostMessageW($h,0x10,[IntPtr]0,[IntPtr]0); if (-not $p.WaitForExit(4000)) { "did not exit, stopping"; Stop-Process $p }
 } }
