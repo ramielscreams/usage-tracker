@@ -23,8 +23,6 @@ public static class B {
  public static string Title(IntPtr h){ var s=new StringBuilder(400); GetWindowTextW(h,s,400); return s.ToString(); } }
 '@
 Add-Type -AssemblyName System.Windows.Forms
-# A UTF-8 console would put a byte-order mark before piped text, which no agent sends.
-[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 [void][B]::SetProcessDpiAwarenessContext([IntPtr](-4)); $script:bad = 0
 function Check($name, $ok, $info = '') { if (-not $ok) { $script:bad++ }; "{0}  {1} {2}" -f $(if ($ok) {'pass'} else {'FAIL'}), $name, $info }
 function Rect { $r = New-Object B+RECT; [void][B]::GetWindowRect($h, [ref]$r); $r }

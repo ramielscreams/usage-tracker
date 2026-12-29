@@ -41,15 +41,11 @@ pub struct Settings {
     pub notifications: bool,
     pub claude: bool,
     pub codex: bool,
-    pub nvidia: bool,
-    /// Ids of NVIDIA models marked in the model list.
-    pub favourites: Vec<String>,
     /// Top-left corner in physical screen pixels.
     pub position: Option<(i32, i32)>,
     pub alerted: BTreeMap<String, Alerted>,
     pub last_anthropic: Option<Provider>,
     pub last_openai: Option<Provider>,
-    pub last_nvidia: Option<Provider>,
 }
 
 impl Default for Settings {
@@ -63,13 +59,10 @@ impl Default for Settings {
             notifications: false,
             claude: true,
             codex: true,
-            nvidia: true,
-            favourites: vec![],
             position: None,
             alerted: BTreeMap::new(),
             last_anthropic: None,
             last_openai: None,
-            last_nvidia: None,
         }
     }
 }

@@ -661,7 +661,7 @@ mod tests {
                 input: 17,
                 output: 10,
                 cache_read: 200,
-                cache_write: 0,
+                cache_write: 0
             }
         );
         let a = l.agent();

@@ -45,24 +45,3 @@ Reads stop while the display is off or the session is locked. Reading less often
 | Appends to a log that stays open were not seen | not within 6 s | 0.3–0.8 s |
 | Shell icon loader and Direct2D 1.1 loaded Direct3D and the Windows UI stack | 14.7 MB private, 59 MB total | 7.9 MB, 39 MB |
 | Same change, start-up | 339–433 ms | 162–216 ms |
-
-## Version 1.2.0
-
-29 December 2026, the same PC, the published 1.1.0 and 1.2.0 started in turn. 1.2.0 asks NVIDIA's servers directly instead of reading another program's database.
-
-| Measure | 1.1.0 | 1.2.0 |
-|---|---|---|
-| Executable | 1.86 MB | 1.77 MB |
-| Start to visible, 7 starts, median | 165 ms | 165 ms |
-| CPU 3 to 8 s after the start, of one core | 2.0–2.2% | 0.17–0.21% |
-| CPU, quiet, 12 s; with agents working, 34 s | | 0 ms; 0 ms |
-| Private working set, all providers | 9.4–9.6 MB | 9.6–10.4 MB |
-| Private bytes, all providers | 15.7–17.5 MB | 16.9–18.0 MB |
-| GPU; bytes written while idle | 0; 0 | 0; 0 |
-| NVIDIA's first answer after the start | 0.6 s | 2.5–2.7 s |
-| Codex log entry to display | | 278–525 ms |
-
-- **Memory** did not fall with SQLite gone: Windows' network and encryption libraries take about the same.
-- **NVIDIA's answer** is five requests over the internet, each time about 100 KB. Windows keeps the connections for about a minute afterwards, then closes them.
-- **CPU after the start:** 1.1.0 was still reading a 7.5 MB model catalogue then.
-- Sixty reads within eleven seconds added about one handle each. Windows had released all of them a minute later, so nothing builds up at one read in 15 minutes.

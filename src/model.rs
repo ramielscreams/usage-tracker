@@ -87,16 +87,6 @@ pub struct Limit {
     pub at: i64,
 }
 
-/// An allowance whose size is published while its use is not reported, so there is no percentage.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct Cap {
-    pub label: String,
-    /// Requests, at most.
-    pub max: u64,
-    /// When it was read, Unix ms.
-    pub at: i64,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Freshness {
     Live,
@@ -121,15 +111,11 @@ impl Provider {
     pub fn freshness(&self, l: &Limit, now_ms: i64) -> Freshness {
         if l.expired(now_ms) {
             Freshness::Expired
-        } else if self.stale(l.at, now_ms) {
+        } else if now_ms - l.at > STALE_MS || self.unverified_since.is_some_and(|t| l.at < t) {
             Freshness::Stale
         } else {
             Freshness::Live
         }
-    }
-
-    pub fn stale(&self, at: i64, now_ms: i64) -> bool {
-        now_ms - at > STALE_MS || self.unverified_since.is_some_and(|t| at < t)
     }
 }
 
@@ -171,12 +157,6 @@ pub enum Status {
     SignedOut,
     /// The account has no subscription windows, for example API-key sign-in.
     NoLimits,
-    /// No API key was found.
-    NoKey,
-    /// The provider did not accept the API key.
-    KeyRefused,
-    /// The provider asked to wait this many seconds.
-    Wait(i64),
     Failed(String),
 }
 
@@ -188,11 +168,6 @@ pub struct Provider {
     pub plan: Option<String>,
     pub account: Option<String>,
     pub limits: Vec<Limit>,
-    #[serde(default)]
-    pub caps: Vec<Cap>,
-    /// Further facts for the larger views: label, explanation, value.
-    #[serde(default)]
-    pub extra: Vec<(String, String, String)>,
     /// Provider-reported share of the weekly allowance by product, percent of the limit.
     pub split: Vec<(String, f32)>,
     /// Extra usage or credit balance, only when the provider reports one.
@@ -317,9 +292,6 @@ pub struct Snapshot {
     pub openai: Provider,
     pub claude_code: Agent,
     pub codex: Agent,
-    pub nvidia: Provider,
-    /// The models NVIDIA hosts, once its list was read.
-    pub models: std::sync::Arc<Vec<crate::nvidia::Model>>,
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 //! What the widget shows. Pure drawing from a snapshot: no window, no I/O.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -10,26 +9,22 @@ use crate::model::*;
 use crate::settings::Size;
 use crate::time::{countdown, local};
 
-pub const PAD: f32 = 18.0;
+const PAD: f32 = 18.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     /// Whether the wallpaper shows through `tint`.
     pub glass: bool,
     tint: Rgba,
-    pub text: Rgba,
-    pub second: Rgba,
-    pub third: Rgba,
-    pub track: Rgba,
-    pub line: Rgba,
+    text: Rgba,
+    second: Rgba,
+    third: Rgba,
+    track: Rgba,
+    line: Rgba,
     good: Rgba,
     warn: Rgba,
     bad: Rgba,
-    pub accent: Rgba,
-    /// Text that needs attention. Darker than `warn`, which is made for areas.
-    pub caution: Rgba,
-    /// A control that is switched on.
-    pub raised: Rgba,
+    accent: Rgba,
     shadow: f32,
     light: f32,
 }
@@ -56,8 +51,6 @@ impl Theme {
                 warn: rgba(0xFF9F0A, 1.0),
                 bad: rgba(0xFF453A, 1.0),
                 accent: rgba(0x0A84FF, 1.0),
-                caution: rgba(0xFFB340, 1.0),
-                raised: rgba(0x0A84FF, 0.45),
                 shadow: 0.13,
                 light: 0.26 + 0.6 * k,
             }
@@ -79,8 +72,6 @@ impl Theme {
                 warn: rgba(0xFF9500, 1.0),
                 bad: rgba(0xFF3B30, 1.0),
                 accent: rgba(0x007AFF, 1.0),
-                caution: rgba(0xA34700, 1.0),
-                raised: rgba(0x007AFF, 0.22),
                 shadow: 0.07,
                 light: 0.75,
             }
@@ -101,46 +92,6 @@ impl Theme {
 pub struct Icons {
     pub claude: Option<Pixels>,
     pub openai: Option<Pixels>,
-    pub nvidia: Option<Pixels>,
-}
-
-/// What the card shows.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub enum Page {
-    #[default]
-    Main,
-    Details,
-    /// From the menu only: the models NVIDIA hosts.
-    Models(Browse),
-}
-
-/// The model list's search and filters.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub struct Browse {
-    pub query: String,
-    pub developer: Option<String>,
-    pub family: Option<String>,
-    /// One bit of `nvidia::kind`, or 0 for all.
-    pub kind: u16,
-    pub favourites: bool,
-    /// Index of the first model shown.
-    pub scroll: usize,
-    pub open: Option<String>,
-    /// The search field has the keyboard.
-    pub typing: bool,
-}
-
-#[derive(Clone, PartialEq, Debug)]
-pub enum Action {
-    Back,
-    Search,
-    Clear,
-    Developer,
-    Family,
-    Kind,
-    Favourites,
-    Star(String),
-    Open(String),
 }
 
 pub struct View<'a> {
@@ -152,28 +103,29 @@ pub struct View<'a> {
     pub wallpaper: Option<(&'a Pixels, D2D_RECT_F)>,
     /// Bar and ring fill currently on screen, by limit. Differs from the snapshot mid-transition.
     pub fills: &'a BTreeMap<String, f32>,
-    pub favourites: &'a [String],
-    /// Filled while drawing: what can be clicked, in DIPs relative to the card.
-    pub hits: RefCell<Vec<(D2D_RECT_F, Action)>>,
 }
 
-const VALUE: Font = Font {
-    size: 17.0,
+const BIG: Font = Font {
+    size: 25.0,
     weight: 640,
 };
-pub const NAME: Font = Font {
+const VALUE: Font = Font {
+    size: 19.0,
+    weight: 640,
+};
+const NAME: Font = Font {
     size: 13.0,
     weight: 620,
 };
-pub const BODY: Font = Font {
+const BODY: Font = Font {
     size: 11.0,
     weight: 480,
 };
-pub const STRONG: Font = Font {
+const STRONG: Font = Font {
     size: 11.0,
     weight: 620,
 };
-pub const NOTE: Font = Font {
+const NOTE: Font = Font {
     size: 10.5,
     weight: 460,
 };
@@ -185,18 +137,14 @@ pub fn fill_key(provider: &str, l: &Limit) -> String {
 
 /// Every gauge the snapshot calls for, with its target fill.
 pub fn targets(s: &Snapshot, now: i64) -> BTreeMap<String, f32> {
-    [
-        ("Claude", &s.anthropic),
-        ("ChatGPT", &s.openai),
-        ("NVIDIA", &s.nvidia),
-    ]
-    .into_iter()
-    .flat_map(|(n, p)| {
-        p.limits
-            .iter()
-            .map(move |l| (fill_key(n, l), l.remaining(now).unwrap_or(0.0) / 100.0))
-    })
-    .collect()
+    [("Claude", &s.anthropic), ("ChatGPT", &s.openai)]
+        .into_iter()
+        .flat_map(|(n, p)| {
+            p.limits
+                .iter()
+                .map(move |l| (fill_key(n, l), l.remaining(now).unwrap_or(0.0) / 100.0))
+        })
+        .collect()
 }
 
 fn percent(l: Option<&Limit>, now: i64) -> String {
@@ -232,7 +180,7 @@ fn until_clock(p: &Provider, l: &Limit, now: i64) -> String {
 }
 
 /// "00:40" today or within the coming 24 hours, "Sat 23:30" otherwise.
-pub fn clock(ms: i64, now: i64) -> String {
+fn clock(ms: i64, now: i64) -> String {
     let (t, n) = (local(ms), local(now));
     let hm = format!("{:02}:{:02}", t.wHour, t.wMinute);
     if (t.wDay, t.wMonth) == (n.wDay, n.wMonth) || (now..now + 86_400_000).contains(&ms) {
@@ -264,9 +212,6 @@ fn status_text(s: &Status) -> &'static str {
         Status::NotInstalled => "Not installed",
         Status::SignedOut => "Signed out",
         Status::NoLimits => "No plan limits",
-        Status::NoKey => "No API key",
-        Status::KeyRefused => "Key refused",
-        Status::Wait(_) => "Asked to wait",
     }
 }
 
@@ -283,47 +228,27 @@ struct Side<'a> {
     name: &'static str,
     tool: &'static str,
     p: &'a Provider,
-    /// Its agent on this PC. NVIDIA has none.
-    agent: Option<&'a Agent>,
+    agent: &'a Agent,
     icon: Option<&'a Pixels>,
 }
 
-/// One column of a provider's row: a figure, what it is, and what goes with it.
-struct Figure {
-    value: String,
-    label: String,
-    note: String,
-    ink: Rgba,
-    note_ink: Rgba,
-}
-
-/// A line of text in the larger views: label, explanation, value.
-pub type Line = (String, String, String);
-
 impl<'a> View<'a> {
-    fn sides(&self) -> [Side<'a>; 3] {
+    fn sides(&self) -> [Side<'a>; 2] {
         let (s, i) = (self.snap, self.icons);
         [
             Side {
                 name: "Claude",
                 tool: "Claude Code",
                 p: &s.anthropic,
-                agent: Some(&s.claude_code),
+                agent: &s.claude_code,
                 icon: i.claude.as_ref(),
             },
             Side {
                 name: "ChatGPT",
                 tool: "Codex",
                 p: &s.openai,
-                agent: Some(&s.codex),
+                agent: &s.codex,
                 icon: i.openai.as_ref(),
-            },
-            Side {
-                name: "NVIDIA",
-                tool: "NVIDIA API",
-                p: &s.nvidia,
-                agent: None,
-                icon: i.nvidia.as_ref(),
             },
         ]
     }
@@ -345,44 +270,21 @@ impl<'a> View<'a> {
         }
     }
 
-    pub fn draw(&self, c: &Canvas, size: Size, page: &Page) {
-        let (w, h) = self.card_size(size, page);
+    pub fn draw(&self, c: &Canvas, size: Size, details: bool) {
+        let (w, h) = card_size(self.snap, size, details, self.now);
         let t = &self.theme;
         c.card(w, h, t.tint, self.wallpaper.filter(|_| t.glass));
         c.card_edge(w, h, t.shadow, t.light, 1.0);
-        match (page, size) {
-            (Page::Details, _) => self.details(c, w),
-            (Page::Models(b), _) => self.models_page(c, w, h, b),
-            (Page::Main, Size::Small) => self.small(c),
-            (Page::Main, Size::Medium) => self.medium(c),
-            (Page::Main, Size::Large) => self.large(c, w, h),
+        match (details, size) {
+            (true, _) => self.details(c, w),
+            (_, Size::Small) => self.small(c),
+            (_, Size::Medium) => self.columns(c, false),
+            (_, Size::Large) => self.large(c, w, h),
         }
     }
 
-    /// Card size in DIPs.
-    pub fn card_size(&self, size: Size, page: &Page) -> (f32, f32) {
-        let lines = |n: usize| n as f32 * ROW;
-        match (page, size) {
-            (Page::Details, _) => {
-                let n: usize = self
-                    .sides()
-                    .iter()
-                    .map(|x| rows(x, self.snap, self.now).len())
-                    .sum();
-                (WIDE, 12.0 + 3.0 * 26.0 + 2.0 * 14.0 + lines(n) + 12.0)
-            }
-            (Page::Models(_), _) => (WIDE, crate::panel::MODELS_HEIGHT),
-            (Page::Main, Size::Small) => (180.0, 180.0),
-            (Page::Main, Size::Medium) => (WIDE, 172.0),
-            (Page::Main, Size::Large) => {
-                let n: usize = self.sides().iter().map(|s| self.lines(s).len()).sum();
-                (WIDE, 8.0 + 3.0 * SECTION + lines(n) + 24.0)
-            }
-        }
-    }
-
-    pub fn icon(&self, c: &Canvas, name: &str, px: Option<&Pixels>, x: f32, y: f32, size: f32) {
-        match px {
+    fn icon(&self, c: &Canvas, side: &Side, x: f32, y: f32, size: f32) {
+        match side.icon {
             Some(px) if px.is_glyph() => c.image(&px.recolored(self.theme.text), x, y, size),
             Some(px) => c.image(px, x, y, size),
             None => {
@@ -393,7 +295,7 @@ impl<'a> View<'a> {
                     weight: 640,
                 };
                 c.text(
-                    &name[..1],
+                    &side.name[..1],
                     x,
                     y + size * 0.7,
                     size,
@@ -405,262 +307,316 @@ impl<'a> View<'a> {
         }
     }
 
-    fn ring(&self, c: &Canvas, side: &Side, l: Option<&Limit>, cx: f32, cy: f32) {
-        c.arc(cx, cy, RING, THICK, 1.0, self.theme.track);
+    fn ring(
+        &self,
+        c: &Canvas,
+        side: &Side,
+        l: Option<&Limit>,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        width: f32,
+    ) {
+        c.arc(cx, cy, r, width, 1.0, self.theme.track);
         if let Some(l) = l {
             let f = self.fill(side, l);
             if f > 0.0 {
-                let ink = self.theme.level(side.p, l, self.now);
-                c.arc(cx, cy, RING, THICK, f, ink);
+                c.arc(cx, cy, r, width, f, self.theme.level(side.p, l, self.now));
             }
         }
-        let i = RING * 1.02;
-        self.icon(c, side.name, side.icon, cx - i / 2.0, cy - i / 2.0, i);
+        let i = r * 0.98;
+        self.icon(c, side, cx - i / 2.0, cy - i / 2.0, i);
     }
 
-    /// Value and label share a baseline, the note goes below.
-    fn figure(&self, c: &Canvas, f: &Figure, x: f32, y: f32, w: f32) {
-        let t = &self.theme;
-        c.text(&f.value, x, y, w, VALUE, f.ink, Align::Left);
-        let used = c.width(&f.value, VALUE) + 5.0;
-        c.text(&f.label, x + used, y, w - used, NOTE, t.second, Align::Left);
-        c.text(&f.note, x, y + 16.0, w, NOTE, f.note_ink, Align::Left);
-    }
-
-    fn limit_figure(&self, s: &Side, l: &Limit, clock: bool) -> Figure {
-        let t = &self.theme;
-        let live = s.p.freshness(l, self.now) == Freshness::Live;
-        Figure {
-            value: percent(Some(l), self.now),
-            label: l.kind.label(),
-            note: if clock {
-                until_clock(s.p, l, self.now)
-            } else {
-                until(s.p, l, self.now)
-            },
-            ink: match 100.0 - l.used {
-                left if live && left <= 10.0 => t.bad,
-                left if live && left <= 25.0 => t.caution,
-                _ => self.ink(s, l),
-            },
-            note_ink: t.third,
+    fn bar(&self, c: &Canvas, side: &Side, l: &Limit, x: f32, y: f32, w: f32) {
+        const H: f32 = 5.0;
+        c.pill(x, y, w, H, self.theme.track);
+        let f = self.fill(side, l);
+        if f > 0.0 {
+            c.pill(
+                x,
+                y,
+                (w * f).max(H),
+                H,
+                self.theme.level(side.p, l, self.now),
+            );
         }
-    }
-
-    /// Without a percentage: the size of allowance `i` if that is known, else the reason.
-    fn other_figure(&self, s: &Side, i: usize) -> Figure {
-        let cap = s.p.caps.get(i);
-        Figure {
-            value: "—".into(),
-            label: cap.map(|c| c.label.clone()).unwrap_or_default(),
-            note: match cap {
-                Some(_) if s.p.status == Status::KeyRefused => status_text(&s.p.status).into(),
-                Some(c) if s.p.stale(c.at, self.now) => format!("As of {}", clock(c.at, self.now)),
-                Some(c) => format!("Max {}", grouped(c.max)),
-                None => status_text(&s.p.status).into(),
-            },
-            ink: self.theme.second,
-            note_ink: self.theme.third,
-        }
-    }
-
-    fn side_figures(&self, s: &Side, clock: bool) -> [Option<Figure>; 2] {
-        let mut plain =
-            s.p.limits
-                .iter()
-                .filter(|l| !matches!(l.kind, Kind::Scoped(_)));
-        let first = plain.next().map(|l| self.limit_figure(s, l, clock));
-        let second = plain.next().map(|l| self.limit_figure(s, l, clock));
-        // Plans with a single window leave room for what is known locally.
-        let local = || {
-            let agent = s.agent.filter(|a| first.is_some() && a.known)?;
-            Some(Figure {
-                value: tokens(agent.today.total()),
-                label: "Today".into(),
-                note: s.tool.into(),
-                ink: self.theme.text,
-                note_ink: self.theme.third,
-            })
-        };
-        if first.is_none() {
-            let more = (s.p.caps.len() > 1).then(|| self.other_figure(s, 1));
-            return [Some(self.other_figure(s, 0)), more];
-        }
-        let second = second.or_else(local);
-        [first, second]
     }
 
     fn small(&self, c: &Canvas) {
+        let t = &self.theme;
         for (i, s) in self.sides().iter().enumerate() {
-            let (cx, cy) = (35.0, 38.0 + i as f32 * 52.0);
+            let (x, w) = (PAD - 6.0 + i as f32 * 80.0, 76.0);
+            let cx = x + w / 2.0;
             let l = tightest(s.p, self.now);
-            self.ring(c, s, l, cx, cy);
-            let f = match l {
-                Some(l) => self.limit_figure(s, l, false),
-                None => self.other_figure(s, 0),
-            };
-            self.figure(c, &f, 66.0, cy + 1.0, 102.0);
+            self.ring(c, s, l, cx, 50.0, 29.0, 6.5);
+            match l {
+                Some(l) => {
+                    c.text(
+                        &percent(Some(l), self.now),
+                        x,
+                        109.0,
+                        w,
+                        VALUE,
+                        self.ink(s, l),
+                        Align::Center,
+                    );
+                    c.text(&l.kind.label(), x, 126.0, w, BODY, t.second, Align::Center);
+                    c.text(
+                        &until(s.p, l, self.now),
+                        x,
+                        151.0,
+                        w,
+                        NOTE,
+                        t.third,
+                        Align::Center,
+                    );
+                }
+                None => {
+                    c.text("—", x, 109.0, w, VALUE, t.second, Align::Center);
+                    c.text(
+                        status_text(&s.p.status),
+                        x,
+                        126.0,
+                        w,
+                        NOTE,
+                        t.third,
+                        Align::Center,
+                    );
+                }
+            }
         }
     }
 
-    /// A provider's row, the same in medium and large: ring, name, two figures.
-    fn row(
-        &self,
-        c: &Canvas,
-        y: f32,
-        name: &str,
-        sub: &str,
-        working: u32,
-        figures: &[Option<Figure>; 2],
-    ) {
+    /// The two provider columns shared by medium and large. Returns nothing drawn below y = 164.
+    fn columns(&self, c: &Canvas, timestamps: bool) {
         let t = &self.theme;
-        const X: f32 = 68.0;
-        c.text(name, X, y - 1.0, 118.0, NAME, t.text, Align::Left);
-        if working > 0 {
-            let x = X + c.width(name, NAME) + 7.0;
-            c.pill(x, y - 9.0, 6.0, 6.0, t.accent);
-            if working > 1 {
-                let n = working.to_string();
-                c.text(&n, x + 10.0, y - 1.0, 30.0, NOTE, t.second, Align::Left);
-            }
-        }
-        c.text(sub, X, y + 15.0, 128.0, NOTE, t.second, Align::Left);
-        for (f, x) in figures.iter().zip([204.0, 310.0]) {
-            if let Some(f) = f {
-                self.figure(c, f, x, y - 1.0, 98.0);
-            }
-        }
-    }
-
-    fn side_row(&self, c: &Canvas, s: &Side, cy: f32, clock: bool) {
-        let main =
-            s.p.limits
-                .iter()
-                .find(|l| !matches!(l.kind, Kind::Scoped(_)));
-        self.ring(c, s, main, 37.0, cy);
-        let model = s.agent.and_then(|a| a.model.as_deref());
-        let sub = model.or(s.p.plan.as_deref());
-        let figures = self.side_figures(s, clock);
-        self.row(
-            c,
-            cy + 1.0,
-            s.name,
-            sub.unwrap_or(""),
-            s.agent.map_or(0, |a| a.working),
-            &figures,
-        );
-    }
-
-    fn medium(&self, c: &Canvas) {
         for (i, s) in self.sides().iter().enumerate() {
-            self.side_row(c, s, 37.0 + i as f32 * 49.0, false);
-        }
-    }
-
-    /// One line. The label keeps its full width, then the note gets what the value leaves.
-    pub fn line(&self, c: &Canvas, y: f32, w: f32, (label, note, value): &Line) {
-        let t = &self.theme;
-        let base = y + 13.0;
-        let vw = c.width(value, STRONG);
-        let end = w - PAD - if vw > 0.0 { vw + 8.0 } else { 0.0 };
-        let x = PAD + (c.width(label, BODY) + 10.0).max(106.0);
-        c.text(label, PAD, base, end - PAD, BODY, t.second, Align::Left);
-        c.text(
-            value,
-            PAD,
-            base,
-            w - 2.0 * PAD,
-            STRONG,
-            t.text,
-            Align::Right,
-        );
-        if end > x + 12.0 {
-            c.text(note, x, base, end - x, NOTE, t.third, Align::Left);
-        }
-    }
-
-    /// What large shows below a provider's row.
-    fn lines(&self, s: &Side) -> Vec<Line> {
-        let mut v: Vec<Line> = vec![];
-        for l in
-            s.p.limits
-                .iter()
-                .filter(|l| matches!(l.kind, Kind::Scoped(_)))
-                .take(2)
-        {
-            let left = percent(Some(l), self.now);
-            v.push((l.kind.label(), until_clock(s.p, l, self.now), left));
-        }
-        // The split describes the weekly window, so it is only as good as that figure.
-        let weekly =
-            s.p.limits
-                .iter()
-                .any(|l| l.kind == Kind::Weekly && s.p.freshness(l, self.now) == Freshness::Live);
-        let share = |own: bool| -> Option<String> {
-            let mut it = s.p.split.iter().filter(|(n, _)| (n == s.tool) == own);
-            let first = it.next().filter(|_| weekly)?.1;
-            let sum = first + it.map(|(_, v)| v).sum::<f32>();
-            Some(format!("{sum:.0}% of weekly"))
-        };
-        let Some(a) = s.agent else {
-            if s.p.limits.is_empty() {
-                v.push(unreported());
-            }
-            v.extend(s.p.extra.iter().cloned());
-            v.extend(models_line(self.snap));
-            return v;
-        };
-        if a.known {
-            let t = &a.today;
-            let made = in_out(t);
-            let today = format!("{} today", tokens(t.total()));
-            v.push((s.tool.into(), share(true).unwrap_or(made), today));
-            let context = a.context.map(|x| match x.window {
-                Some(w) => format!("Context {:.0}%", x.tokens as f64 * 100.0 / w as f64),
-                None => format!("Context {}", tokens(x.tokens)),
+            let w = 160.0;
+            let x = PAD + i as f32 * (380.0 - 2.0 * PAD - w);
+            let main =
+                s.p.limits
+                    .iter()
+                    .find(|l| !matches!(l.kind, Kind::Scoped(_)));
+            let long = s.p.limits.iter().find(|l| {
+                !matches!(l.kind, Kind::Scoped(_)) && Some(&l.kind) != main.map(|m| &m.kind)
             });
-            let session = match a.session.total() {
-                0 => "None today".into(),
-                n => tokens(n),
-            };
-            v.push(("This session".into(), context.unwrap_or_default(), session));
-        } else {
-            v.push((s.tool.into(), "No session records found".into(), "—".into()));
+
+            c.text(s.name, x, 29.0, 90.0, NAME, t.text, Align::Left);
+            if s.agent.working > 0 {
+                let label = if s.agent.working == 1 {
+                    "Working".into()
+                } else {
+                    format!("{} working", s.agent.working)
+                };
+                let tw = c.width(&label, NOTE);
+                c.text(&label, x, 29.0, w, NOTE, t.second, Align::Right);
+                c.pill(x + w - tw - 10.0, 22.5, 6.0, 6.0, t.accent);
+            }
+
+            self.ring(c, s, main, x + 28.0, 71.0, 25.0, 6.0);
+            let (tx, tw) = (x + 68.0, w - 68.0);
+            match main {
+                Some(l) => {
+                    c.text(
+                        &percent(Some(l), self.now),
+                        tx,
+                        71.0,
+                        tw,
+                        BIG,
+                        self.ink(s, l),
+                        Align::Left,
+                    );
+                    c.text(&l.kind.label(), tx, 87.0, tw, BODY, t.second, Align::Left);
+                    let note = if timestamps {
+                        until_clock(s.p, l, self.now)
+                    } else {
+                        until(s.p, l, self.now)
+                    };
+                    c.text(&note, tx, 101.0, tw + 6.0, NOTE, t.third, Align::Left);
+                }
+                None => {
+                    c.text("—", tx, 71.0, tw, BIG, t.second, Align::Left);
+                    c.text(
+                        status_text(&s.p.status),
+                        tx,
+                        87.0,
+                        tw,
+                        NOTE,
+                        t.third,
+                        Align::Left,
+                    );
+                }
+            }
+
+            if let Some(l) = long {
+                c.text(&l.kind.label(), x, 127.0, w, BODY, t.second, Align::Left);
+                c.text(
+                    &percent(Some(l), self.now),
+                    x,
+                    127.0,
+                    w,
+                    STRONG,
+                    self.ink(s, l),
+                    Align::Right,
+                );
+                self.bar(c, s, l, x, 134.0, w);
+                let note = if timestamps {
+                    until_clock(s.p, l, self.now)
+                } else {
+                    until(s.p, l, self.now)
+                };
+                c.text(&note, x, 154.0, w, NOTE, t.third, Align::Left);
+            }
         }
-        if s.p.split.is_empty() {
-            let (note, value) = match &s.p.account_day {
-                Some((d, n)) => (format!("All devices, {}", short_date(d)), tokens(*n)),
-                None => (String::new(), "Unavailable".into()),
-            };
-            v.push(("Account tokens".into(), note, value));
-        } else {
-            let share = share(false).unwrap_or_else(|| "—".into());
-            let note = "Chats, Cowork and other apps".into();
-            v.push((format!("{} apps", s.name), note, share));
-        }
-        v
     }
 
     fn large(&self, c: &Canvas, w: f32, h: f32) {
         let t = &self.theme;
-        let mut y = 8.0;
-        for (i, s) in self.sides().iter().enumerate() {
-            if i > 0 {
-                y += 8.0;
-                c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
-                y += 1.0;
+        self.columns(c, true);
+        let mut y = 166.0;
+        if let Some(rows) = scoped_rows(self.snap) {
+            for (i, s) in self.sides().iter().enumerate() {
+                let x = PAD + i as f32 * (w - 2.0 * PAD - 160.0);
+                for (j, l) in
+                    s.p.limits
+                        .iter()
+                        .filter(|l| matches!(l.kind, Kind::Scoped(_)))
+                        .take(rows)
+                        .enumerate()
+                {
+                    let yy = y + j as f32 * 24.0;
+                    c.text(
+                        &l.kind.label(),
+                        x,
+                        yy + 8.0,
+                        120.0,
+                        BODY,
+                        t.second,
+                        Align::Left,
+                    );
+                    c.text(
+                        &percent(Some(l), self.now),
+                        x,
+                        yy + 8.0,
+                        160.0,
+                        STRONG,
+                        self.ink(s, l),
+                        Align::Right,
+                    );
+                    self.bar(c, s, l, x, yy + 14.0, 160.0);
+                }
             }
-            self.side_row(c, s, y + 27.0, true);
-            y += SECTION - 9.0;
-            for l in &self.lines(s) {
-                self.line(c, y, w, l);
-                y += ROW;
+            y += rows as f32 * 24.0 + 4.0;
+        }
+        c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
+
+        let s = self.snap;
+        // The split describes the weekly window, so it is only as good as that figure.
+        let weekly_live = s.anthropic.limits.iter().any(|l| {
+            l.kind == Kind::Weekly && s.anthropic.freshness(l, self.now) == Freshness::Live
+        });
+        let share = |code: bool| -> Option<f32> {
+            weekly_live.then_some(())?;
+            let mut it = s
+                .anthropic
+                .split
+                .iter()
+                .filter(|(n, _)| (n == "Claude Code") == code)
+                .peekable();
+            it.peek()?;
+            Some(it.map(|(_, v)| v).sum())
+        };
+        let weekly = |v: Option<f32>| v.map(|v| format!("{v:.0}% of weekly")).unwrap_or_default();
+        let agent = |a: &Agent| -> (String, String) {
+            if !a.known {
+                return ("No session records found".into(), String::new());
             }
+            let mut left = if a.session.total() > 0 {
+                format!("This session {}", tokens(a.session.total()))
+            } else {
+                "No session today".into()
+            };
+            if let Some(x) = a.context {
+                left += &match x.window {
+                    Some(w) => format!(" · Context {:.0}%", x.tokens as f64 * 100.0 / w as f64),
+                    None => format!(" · Context {}", tokens(x.tokens)),
+                };
+            }
+            (left, format!("{} today", tokens(a.today.total())))
+        };
+        let (cc, cc_day) = agent(&s.claude_code);
+        let (cx, cx_day) = agent(&s.codex);
+        let account = match &s.openai.account_day {
+            Some((d, n)) => (format!("Account tokens, {}", short_date(d)), tokens(*n)),
+            None => ("Account tokens".into(), "Unavailable".into()),
+        };
+        let model = |a: &Agent| a.model.clone().unwrap_or_default();
+        let rows = [
+            (
+                "Claude Code",
+                model(&s.claude_code),
+                weekly(share(true)),
+                cc,
+                cc_day,
+            ),
+            (
+                "Claude",
+                String::new(),
+                weekly(share(false)),
+                "Chats, Cowork and other apps".into(),
+                String::new(),
+            ),
+            ("Codex", model(&s.codex), String::new(), cx, cx_day),
+            (
+                "ChatGPT",
+                String::new(),
+                String::new(),
+                account.0,
+                account.1,
+            ),
+        ];
+        let step = (h - 26.0 - y - 6.0) / 4.0;
+        for (i, (name, model, right, note, note_right)) in rows.iter().enumerate() {
+            let top = y + 6.0 + i as f32 * step;
+            let (b1, b2) = (top + step / 2.0 - 2.5, top + step / 2.0 + 12.5);
+            c.text(
+                name,
+                PAD,
+                b1,
+                200.0,
+                Font {
+                    size: 12.0,
+                    weight: 620,
+                },
+                t.text,
+                Align::Left,
+            );
+            let nx =
+                PAD + c.width(
+                    name,
+                    Font {
+                        size: 12.0,
+                        weight: 620,
+                    },
+                ) + 6.0;
+            c.text(model, nx, b1, 140.0, BODY, t.second, Align::Left);
+            c.text(right, PAD, b1, w - 2.0 * PAD, STRONG, t.text, Align::Right);
+            c.text(note, PAD, b2, 230.0, NOTE, t.third, Align::Left);
+            c.text(
+                note_right,
+                PAD,
+                b2,
+                w - 2.0 * PAD,
+                NOTE,
+                t.second,
+                Align::Right,
+            );
         }
         c.text(
             &self.sync_text(),
             PAD,
-            h - 11.0,
+            h - 13.0,
             w - 2.0 * PAD,
             NOTE,
             t.third,
@@ -674,22 +630,35 @@ impl<'a> View<'a> {
                 .map(|t| clock(t, self.now))
                 .unwrap_or_else(|| "never".into())
         };
-        let at = self.sides().map(|s| (s.name, one(s.p)));
-        if at.iter().all(|x| x.1 == at[0].1) {
-            return format!("Synced {}", at[0].1);
+        let (a, b) = (one(&self.snap.anthropic), one(&self.snap.openai));
+        if a == b {
+            format!("Synced {a}")
+        } else {
+            format!("Claude synced {a} · ChatGPT {b}")
         }
-        let each = at.map(|(name, at)| format!("{name} {at}"));
-        format!("Synced: {}", each.join(" · "))
     }
 
     fn details(&self, c: &Canvas, w: f32) {
         let t = &self.theme;
         let mut y = 12.0;
-        let head = |y: f32, name: &str, px: Option<&Pixels>, right: &str| {
-            self.icon(c, name, px, PAD, y + 4.0, 18.0);
-            c.text(name, PAD + 26.0, y + 18.0, 200.0, NAME, t.text, Align::Left);
+        for (i, s) in self.sides().iter().enumerate() {
+            if i > 0 {
+                y += 8.0;
+                c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
+                y += 6.0;
+            }
+            self.icon(c, s, PAD, y + 4.0, 18.0);
             c.text(
-                right,
+                s.name,
+                PAD + 26.0,
+                y + 18.0,
+                200.0,
+                NAME,
+                t.text,
+                Align::Left,
+            );
+            c.text(
+                s.p.plan.as_deref().unwrap_or(""),
                 PAD,
                 y + 18.0,
                 w - 2.0 * PAD,
@@ -697,80 +666,35 @@ impl<'a> View<'a> {
                 t.second,
                 Align::Right,
             );
-        };
-        for (i, s) in self.sides().iter().enumerate() {
-            if i > 0 {
-                y += 8.0;
-                c.rect(PAD, y, w - 2.0 * PAD, 1.0, t.line);
-                y += 6.0;
-            }
-            head(y, s.name, s.icon, s.p.plan.as_deref().unwrap_or(""));
             y += 26.0;
-            for l in &rows(s, self.snap, self.now) {
-                self.line(c, y, w, l);
+            for (label, note, value) in rows(s, self.now) {
+                c.text(&label, PAD, y + 13.0, 108.0, BODY, t.second, Align::Left);
+                c.text(
+                    &value,
+                    PAD,
+                    y + 13.0,
+                    w - 2.0 * PAD,
+                    STRONG,
+                    t.text,
+                    Align::Right,
+                );
+                c.text(
+                    &note,
+                    PAD + 112.0,
+                    y + 13.0,
+                    // The value's own width at most, so long notes keep all the room there is.
+                    w - 2.0 * PAD - 112.0 - 8.0 - 7.0 * value.chars().count() as f32,
+                    NOTE,
+                    t.third,
+                    Align::Left,
+                );
                 y += ROW;
             }
         }
     }
-
-    /// Make an area clickable. Later areas lie on top of earlier ones.
-    pub fn hit(&self, x: f32, y: f32, w: f32, h: f32, a: Action) {
-        let area = D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        self.hits.borrow_mut().push((area, a));
-    }
 }
 
-const RING: f32 = 17.5;
-const THICK: f32 = 4.5;
-/// Width of every view but the small one.
-const WIDE: f32 = 420.0;
-/// A provider in large, without its lines.
-const SECTION: f32 = 62.0;
-pub const ROW: f32 = 18.0;
-
-pub fn in_out(t: &Tokens) -> String {
-    format!(
-        "In {} · Out {}",
-        tokens(t.input + t.cache_write),
-        tokens(t.output)
-    )
-}
-
-/// "10,000", as the console writes it.
-fn grouped(n: u64) -> String {
-    let d = n.to_string();
-    let parts: Vec<&str> = d
-        .as_bytes()
-        .rchunks(3)
-        .rev()
-        .map(|p| std::str::from_utf8(p).unwrap_or_default())
-        .collect();
-    parts.join(",")
-}
-
-fn unreported() -> Line {
-    let note = "Not reported by NVIDIA";
-    ("Used, remaining".into(), note.into(), "—".into())
-}
-
-/// How many hosted models there are, and how many of them NVIDIA says are running.
-fn models_line(s: &Snapshot) -> Option<Line> {
-    use crate::nvidia::State;
-    let of = |state| s.models.iter().filter(|m| m.state == Some(state)).count();
-    let (active, degraded, inactive) =
-        (of(State::Active), of(State::Degraded), of(State::Inactive));
-    let note = match active + degraded + inactive {
-        0 => "State not reported".into(),
-        _ => format!("{active} active, {degraded} degraded, {inactive} inactive"),
-    };
-    let n = s.models.len();
-    (n > 0).then(|| ("Models".into(), note, format!("{n} hosted")))
-}
+const ROW: f32 = 18.0;
 
 fn short_date(iso: &str) -> String {
     let month = iso
@@ -790,8 +714,8 @@ fn short_date(iso: &str) -> String {
 }
 
 /// Details for one provider as (label, note, value).
-fn rows(s: &Side, snap: &Snapshot, now: i64) -> Vec<Line> {
-    let mut v: Vec<Line> = vec![];
+fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
+    let mut v: Vec<(String, String, String)> = vec![];
     for l in &s.p.limits {
         let note = match l.resets_at {
             Some(r) if s.p.freshness(l, now) == Freshness::Live => {
@@ -813,33 +737,9 @@ fn rows(s: &Side, snap: &Snapshot, now: i64) -> Vec<Line> {
             Status::Failed(why) => why.clone(),
             Status::NotInstalled => format!("{} was not found", s.tool),
             Status::SignedOut => format!("Sign in to {}", s.tool),
-            Status::NoKey => "Add it under Integration settings".into(),
-            Status::KeyRefused => "NVIDIA did not accept the API key".into(),
-            Status::Wait(s) => format!("Asked to wait {}", countdown(*s)),
-            Status::Ok if !s.p.caps.is_empty() => String::new(),
             other => status_text(other).into(),
         };
-        if !why.is_empty() {
-            v.push(("Allowance".into(), why, "—".into()));
-        }
-    }
-    for c in &s.p.caps {
-        let note = match s.p.stale(c.at, now) {
-            true => format!("As of {}", clock(c.at, now)),
-            false => "Requests, published by NVIDIA".into(),
-        };
-        v.push((
-            format!("{} limit", c.label),
-            note,
-            format!("Up to {}", grouped(c.max)),
-        ));
-    }
-    if s.p.limits.is_empty() && !s.p.caps.is_empty() {
-        v.push(unreported());
-    }
-    v.extend(s.p.extra.iter().cloned());
-    if s.agent.is_none() {
-        v.extend(models_line(snap));
+        v.push(("Allowance".into(), why, "—".into()));
     }
     let weekly =
         s.p.limits
@@ -852,10 +752,16 @@ fn rows(s: &Side, snap: &Snapshot, now: i64) -> Vec<Line> {
             format!("{pct:.0}%"),
         ));
     }
-    let none = Agent::default();
-    let a = s.agent.unwrap_or(&none);
-    let split = |t: &Tokens| format!("{} · Cached {}", in_out(t), tokens(t.cache_read));
-    if a.known {
+    let a = s.agent;
+    let split = |t: &Tokens| {
+        format!(
+            "In {} · Out {} · Cached {}",
+            tokens(t.input + t.cache_write),
+            tokens(t.output),
+            tokens(t.cache_read)
+        )
+    };
+    if s.agent.known {
         v.push((
             format!("{} today", s.tool),
             split(&a.today),
@@ -901,14 +807,53 @@ fn rows(s: &Side, snap: &Snapshot, now: i64) -> Vec<Line> {
     if let Status::Failed(why) = &s.p.status {
         v.push(("Last attempt".into(), why.clone(), "Failed".into()));
     }
-    let limit = s.p.limits.iter().max_by_key(|l| l.at);
-    let (source, at) = match (limit, s.p.caps.first()) {
-        (Some(l), _) => (l.source.label(), clock(l.at, now)),
-        (_, Some(c)) => ("NVIDIA account and console", clock(c.at, now)),
-        _ => ("", "Never".into()),
-    };
+    let source =
+        s.p.limits
+            .iter()
+            .max_by_key(|l| l.at)
+            .map(|l| l.source.label())
+            .unwrap_or_default();
+    let at =
+        s.p.limits
+            .iter()
+            .map(|l| l.at)
+            .max()
+            .map(|t| clock(t, now))
+            .unwrap_or_else(|| "Never".into());
     v.push(("Updated".into(), source.into(), at));
     v
+}
+
+fn scoped_rows(s: &Snapshot) -> Option<usize> {
+    let n = |p: &Provider| {
+        p.limits
+            .iter()
+            .filter(|l| matches!(l.kind, Kind::Scoped(_)))
+            .count()
+            .min(2)
+    };
+    Some(n(&s.anthropic).max(n(&s.openai))).filter(|n| *n > 0)
+}
+
+/// Card size in DIPs.
+pub fn card_size(s: &Snapshot, size: Size, details: bool, now: i64) -> (f32, f32) {
+    if details {
+        let v = View {
+            snap: s,
+            now,
+            theme: Theme::new(true, false, false),
+            icons: &Icons::default(),
+            wallpaper: None,
+            fills: &BTreeMap::new(),
+        };
+        let n: usize = v.sides().iter().map(|x| rows(x, now).len()).sum();
+        return (380.0, 12.0 + 2.0 * 26.0 + 14.0 + n as f32 * ROW + 14.0);
+    }
+    match size {
+        Size::Small => (180.0, 180.0),
+        Size::Medium => (380.0, 172.0),
+        Size::Large => (380.0, 380.0),
+    }
 }
 
 /// One line per provider for the tray and for screen readers.
@@ -931,9 +876,7 @@ pub fn summary(s: &Snapshot, now: i64) -> String {
             .first()
             .filter(|l| p.freshness(l, now) == Freshness::Stale)
             .map(|l| format!(" as of {}", clock(l.at, now)));
-        if limits.is_empty() && p.status == Status::Ok && !p.caps.is_empty() {
-            format!("{name}: use not reported")
-        } else if limits.is_empty() {
+        if limits.is_empty() {
             format!("{name}: {}", status_text(&p.status))
         } else {
             format!(
@@ -943,23 +886,16 @@ pub fn summary(s: &Snapshot, now: i64) -> String {
             )
         }
     };
-    // Windows cuts a tray text at 127 characters.
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}",
         one("Claude", &s.anthropic),
-        one("ChatGPT", &s.openai),
-        one("NVIDIA", &s.nvidia)
+        one("ChatGPT", &s.openai)
     )
 }
 
 /// Unix ms at which some displayed text next changes by itself.
 pub fn next_change(s: &Snapshot, now: i64) -> Option<i64> {
-    let caps = [&s.anthropic, &s.openai, &s.nvidia]
-        .into_iter()
-        .flat_map(|p| &p.caps)
-        .map(|c| c.at + STALE_MS + 1)
-        .filter(|t| *t > now);
-    [&s.anthropic, &s.openai, &s.nvidia]
+    [&s.anthropic, &s.openai]
         .iter()
         .flat_map(|p| &p.limits)
         .flat_map(|l| {
@@ -973,7 +909,6 @@ pub fn next_change(s: &Snapshot, now: i64) -> Option<i64> {
             [stale, tick.map(|t| t.min(l.resets_at.unwrap() * 1000))]
         })
         .flatten()
-        .chain(caps)
         .min()
 }
 

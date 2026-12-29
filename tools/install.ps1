@@ -26,7 +26,7 @@ if ($Uninstall) {
 $source = "$PSScriptRoot\usage-widget.exe"; if (-not (Test-Path $source)) { throw 'usage-widget.exe must be next to this script.' }
 Stop-Widget; [void](New-Item -ItemType Directory -Force $dir)
 if ($PSScriptRoot -ne $dir) { Copy-Item $source, "$PSScriptRoot\install.ps1", "$PSScriptRoot\LICENSES.txt" $dir -Force }
-$s = (New-Object -ComObject WScript.Shell).CreateShortcut($link); $s.TargetPath = $exe; $s.Description = 'Claude, ChatGPT and NVIDIA usage on the desktop'; $s.Save()
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($link); $s.TargetPath = $exe; $s.Description = 'Claude and ChatGPT usage on the desktop'; $s.Save()
 $v = (Get-Item $exe).VersionInfo.ProductVersion; [void](New-Item $key -Force)
 @{ DisplayName='Usage Widget'; DisplayVersion=$v; DisplayIcon=$exe; Publisher='Usage Widget'; InstallLocation=$dir; UninstallString="powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$dir\install.ps1`" -Uninstall" }.GetEnumerator() | ForEach-Object { Set-ItemProperty $key $_.Key $_.Value }
 Set-ItemProperty $key NoModify 1 -Type DWord; Set-ItemProperty $key NoRepair 1 -Type DWord; Set-ItemProperty $key EstimatedSize ([int]((Get-Item $exe).Length/1KB)) -Type DWord
