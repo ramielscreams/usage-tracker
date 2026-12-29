@@ -14,8 +14,10 @@ One Rust process with two long-lived threads of its own.
 | `model.rs` | Limits, freshness, and which report replaces which |
 | `engine.rs` | When to ask and what to read; publishes snapshots |
 | `claude.rs`, `codex.rs` | One adapter per provider: account query and local records |
+| `choice.rs` | Models, efforts, what may be chosen, undo. No I/O |
 | `watch.rs`, `tail.rs`, `child.rs` | Folder watching, reading appended lines, running a CLI briefly |
 | `ui.rs`, `gfx.rs`, `backdrop.rs`, `icons.rs` | Layout, drawing, wallpaper material, product icons |
+| `popover.rs` | The list of models, a window that exists only while it is open |
 | `window.rs`, `alerts.rs`, `startup.rs`, `settings.rs`, `integration.rs` | Desktop behaviour and settings |
 
 ## Decisions
@@ -23,6 +25,16 @@ One Rust process with two long-lived threads of its own.
 **Three sections, two sources.** ChatGPT and Codex are separate sections that refer to one OpenAI reading, so there is one `codex.exe` query, one gauge value and one notification. Hiding a section changes only the drawing; the reading stops when both are hidden. All sections go through the same drawing code. ChatGPT gets the general limits, and only on plans that share them; limits for single models and local activity belong to Codex. See [the accounting](CAPABILITIES.md#two-allowances-four-products).
 
 **The Codex logo comes from inside the app.** The installed Codex app shows ChatGPT's icon to Windows and carries the Codex logo in its packed files. The widget reads that one entry once and keeps a copy next to its settings. Like the other icons it is not part of this repository. Without the app, a letter stands in.
+
+**Models come with the usage read.** The commands that report usage also list models and settings, so there is no extra process and no timer for them. While the details are open, the two settings folders are watched, and a changed file is read again. Closed, nothing is.
+
+**Claude Code: edit two keys in its file.** Claude Code has a request for this, but it cannot set a model, and in a test it deleted a permission rule it could not read. So the widget changes the keys itself: it takes Claude Code's own lock, reads the file again, changes only what differs, checks that nobody else wrote, replaces the file in one step and reads it back. A file that is not valid JSON is left alone. Shortly after the last change it asks Claude Code what it would use, which reveals an override.
+
+**Codex: let it write.** `config/batchWrite` keeps comments and refuses to write over a newer version of the file; after a conflict the widget reads again and retries. Of several quick choices only the newest is written. Codex has one effort for all models, so the widget remembers the one used with each.
+
+**The list is a window of its own.** The widget never takes the keyboard, but searching a list needs it. The list takes it and gives it back. It shares the widget's font and drawing objects. The widget records what each frame drew where, so what can be clicked is always what is visible.
+
+**The open card steps aside for System Monitor.** That sibling widget always stays in front, so it could cover the controls. The card finds it by its window class and opens beside it if there is room.
 
 **Ask through the installed CLIs.** Anthropic does not allow third-party programs to use subscription sign-ins, so the widget never touches credentials or private endpoints. The CLIs run for one to two seconds, send no prompt, and are ended with the widget.
 
@@ -42,4 +54,4 @@ One Rust process with two long-lived threads of its own.
 
 ## Privacy
 
-Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences. Nothing is logged or sent.
+Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences, including the effort last used with each Codex model. Nothing is logged or sent.

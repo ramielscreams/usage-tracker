@@ -64,3 +64,31 @@ Main tools: Rust, clippy, PowerShell and Node.js test scripts, Codex CLI, Claude
 - Tiled and spanned wallpapers use the plain card. A wallpaper slideshow updates the card only when Windows announces the change.
 - Any program running as the same user could send the widget a false status line value.
 - Screenshots use the debug build over a painted background, with invented figures, so that nothing private is captured. The drawing code is the same.
+
+## Version 1.3.0: three sections
+
+**Why the rollback was not visible.** The commit that removed the NVIDIA parts was in the repository, but nobody had installed it. Windows starts the installed copy in `%LOCALAPPDATA%\Programs\UsageWidget`, and that was still version 1.2.0. Starting another copy did not help: a second start only shows the widget that is already running.
+
+- Codex has a section of its own. It shares one reading with ChatGPT; see [the accounting](CAPABILITIES.md#two-allowances-four-products).
+- The released file contains no text of the NVIDIA, OpenCode, database or network parts, and the running widget has no network connection.
+- **Status line input from PowerShell was dropped** if PowerShell put a byte order mark in front of it. Found because a check passed from one shell and failed from another; version 1.0.1 had the same fault.
+- The reviews found that the large view overprinted itself with sections hidden, that model limits belonging to Codex appeared under ChatGPT, and that a plan was named wrongly. All fixed.
+
+## Version 1.4.0: model and reasoning
+
+What each product allows is in [the capability matrix](CAPABILITIES.md#model-and-reasoning-control).
+
+| Area | How | Result |
+|---|---|---|
+| Rules, parsers, editing of settings | 67 automated tests | Pass |
+| Controls end to end | 37 checks with the installed Claude Code and Codex and empty settings folders | Pass |
+| Desktop behaviour, stacking, sections | 23, 25 and 19 checks | Pass |
+| Appearance | Light and dark, details, lists, 100, 150 and 200% scaling, low screen | Inspected |
+
+**Reviews.** A Claude agent reported eight defects and Codex four. Eleven were fixed, among them: a check of the model could ignore the waiting time after failed reads; the list stayed where the card had been; an effort could land on a model chosen elsewhere meanwhile; writing did not take Claude Code's lock. Not changed: "Saved" appears once the file was read back, before Claude Code itself has confirmed the value about a second later. If something overrides it, the text changes then.
+
+**Found by testing.** The widget did not exit while a list was open, and one missing constant would have swallowed most window messages; the compiler warned about it. On the real desktop the sibling widget, System Monitor, covered the controls; the open card now steps aside for it. After a start, the saved figures waited for the list of models; they are shown first again.
+
+**Checks that failed at times.** With somebody working on the PC, the desktop checks failed in some runs: "visible during Show Desktop" and the check next to an always-on-top window in 1.3.0 as well as in 1.4.0, the drag only in runs of 1.4.0. The drag was then repeated in turns, three times with each version, without a failure. The script now says when somebody else moved the mouse. The last full run of every suite passed.
+
+**Not tested:** a real choice arriving in a new session, as that would use the allowance; several monitors; a policy of an organisation; an expired sign-in, apart from no sign-in at all; high contrast on screen; a screen reader.

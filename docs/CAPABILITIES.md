@@ -70,3 +70,39 @@ No source submits a prompt or uses any of the allowance. The widget makes no net
 - OpenAI counts cached tokens inside input tokens and Anthropic does not. Both are shown as uncached input, output and cached.
 - Extra usage reads "Off", "None" or "Unavailable", so a missing value is never mistaken for zero.
 - A sign-out or a different account clears everything from the previous account.
+
+## Model and reasoning control
+
+Checked on 29 December 2026 with Claude Code 2.1.355 and 2.1.358, Codex CLI 0.177.3, the Codex app 26.1218 and the Claude app 20.3155. **Tested** means tried with the installed version, **docs** that it rests on documentation or public source.
+
+| Operation | Claude Code | Codex | Claude and ChatGPT chats |
+|---|---|---|---|
+| Read the chosen model | Yes: `settings.json` *(tested)* | Yes: `config/read` *(tested)* | No interface |
+| List the account's models | Yes: `initialize` *(tested)*. Signed out, a shorter general list | Yes: `model/list`, in pages; hidden ones left out *(tested)* | No interface |
+| Read the levels of each model | Yes: `supportedEffortLevels` *(tested)* | Yes, with descriptions and the default *(tested)* | No interface |
+| Change the default model | Yes: `model` *(tested)* | Yes: `config/batchWrite` *(tested)* | No interface |
+| Change the default effort | Yes, per model: `modelSettings` *(tested)*. Not Max | Yes, one for all models *(tested)* | No interface |
+| Change a running session | **No.** Only the program that started the session can | **No** way found for threads another program owns *(docs)* | No |
+| Notice changes made elsewhere | Yes, while the details are open *(tested)* | Yes, the same *(tested)* | No |
+| See running sessions | Number working, model and effort of the newest | The same | No |
+| Notice an override | Yes: `get_settings` | Yes: where each value comes from | No |
+
+- **Running sessions.** A running Claude Code session was seen to read a changed settings file and keep its model and effort. For Codex, the protocol says that model and effort defaults are not reloaded into loaded threads. Because of this there is no session selector: it could not do anything.
+- **The Claude desktop app** starts its Claude Code sessions with a fixed model, so the default does not reach them.
+- **The Codex app** reads and writes the same `config.toml` for its default. This was seen in the installed app's code, not tried live.
+- **Claude's effort without a choice** is asked from Claude Code and only known for the model in use. For Codex the list contains it.
+- **Kept apart from effort:** Claude Code's ultracode and fast mode, and extended thinking, which current models always use. They have settings of their own, which the widget does not touch.
+- **Not reachable for the widget:** `ANTHROPIC_MODEL` or `CLAUDE_CODE_EFFORT_LEVEL` set in a single terminal, project settings, and `--model`. They win over the default in that session.
+
+### Models and levels found
+
+On the test account. The widget reads this list and contains none of it.
+
+| | Models | Levels |
+|---|---|---|
+| Claude Code | Default (Opus 5.6), Opus 5.6, 5.5, 5, 4.8, 4.7; Sonnet 5.6, 5.5, 5; Fable 5.2, 5.1, 5; Mythos 5.2, 5.1; Haiku 5.5 | Low, Medium, High, Extra High, Max (session only) |
+| | Opus 4.6 | The same without Extra High |
+| | Haiku 4.5 | None |
+| Codex | GPT-6.3-Astra (default) | Low to Max, Ultra, Persistent |
+| | GPT-6.2-Astra, 6.2-Sol, 6.1 Terra, 6.1-Sol, 6-Astra, 6-Sol | Low to Max, Ultra |
+| | GPT-6-Luna, GPT-5.6-Luna | Low to Max |

@@ -45,3 +45,24 @@ Reads stop while the display is off or the session is locked. Reading less often
 | Appends to a log that stays open were not seen | not within 6 s | 0.3–0.8 s |
 | Shell icon loader and Direct2D 1.1 loaded Direct3D and the Windows UI stack | 14.7 MB private, 59 MB total | 7.9 MB, 39 MB |
 | Same change, start-up | 339–433 ms | 162–216 ms |
+
+## Versions 1.3.0 and 1.4.0
+
+29 December 2026, same PC, started in turns.
+
+| Measure | 1.3.0 | 1.4.0, with model controls |
+|---|---|---|
+| Executable | 1.69 MB | 1.80 MB |
+| Start to visible, empty profile, median of 7 | 152 ms | 137 ms |
+| Start to visible, real folders, 5 starts | 144–318 ms | 144–164 ms |
+| CPU, quiet for 4 s, details closed or open | 0% | 0% |
+| Disk writes, quiet | 0 | 0 |
+| Private bytes, details closed | 13.7–14.8 MB | 12.5–13.5 MB |
+| Private bytes, details open | 12.8–16.6 MB | 17.4–18.4 MB |
+| Written per Codex read | 564 KB | 631 KB |
+
+- The table was measured just before two last small changes, the card stepping aside and the order of the first reading. The installed final build, with both tools at work, used 0.28% of one core over 45 s, wrote nothing and held 23 MB of private bytes after its details had been open.
+- **Private working set** of 1.4.0 was 7.8 MB when quiet, as in version 1.0.0.
+- **The list of models** raises private bytes to 26–34 MB while in use. After opening it 100 times there were 27 MB and two more handles: memory the drawing library keeps for reuse, without steady growth.
+- **With Claude Code and Codex at work**, both versions used 0.2–2.2% of one core, for reading the growing session logs.
+- **Each change** starts the tool once: Codex for under half a second, Claude Code for its usual read.
