@@ -6,7 +6,9 @@ One Rust process with two long-lived threads of its own.
  file changes ─┐                                    ┌─ layered window (Direct2D, software)
  claude.exe  ──┤  engine thread  ── snapshot ──▶ UI thread ─ tray icon, notifications
  codex.exe   ──┤  (one wait call)                   └─ menu, drag, system events
- status line ──┘
+ status line ──┤
+ opencode.db ──┤
+ model list  ──┘
 ```
 
 | File | Role |
@@ -14,7 +16,10 @@ One Rust process with two long-lived threads of its own.
 | `model.rs` | Limits, freshness, and which report replaces which |
 | `engine.rs` | When to ask and what to read; publishes snapshots |
 | `claude.rs`, `codex.rs` | One adapter per provider: account query and local records |
+| `opencode.rs`, `sqlite.rs` | NVIDIA usage from OpenCode's database, read-only |
+| `nvidia.rs` | The list of NVIDIA's models |
 | `watch.rs`, `tail.rs`, `child.rs` | Folder watching, reading appended lines, running a CLI briefly |
+| `panel.rs` | The NVIDIA pages |
 | `ui.rs`, `gfx.rs`, `backdrop.rs`, `icons.rs` | Layout, drawing, wallpaper material, product icons |
 | `window.rs`, `alerts.rs`, `startup.rs`, `settings.rs`, `integration.rs` | Desktop behaviour and settings |
 
@@ -25,6 +30,12 @@ One Rust process with two long-lived threads of its own.
 **Date Claude's answers from its own record.** Claude Code repeats its last answer for about a minute, and for as long as it is offline, without saying so. It rewrites a record in `~/.claude.json` at every real fetch. The widget reads that record after each query: a repeated answer keeps its original time, and one older than 90 seconds counts as a failed read.
 
 **Follow open logs directly.** Windows reports an append only when the folder entry is updated, which can wait until the writer closes the file, and Codex keeps its log open. For 30 minutes after a log grows, its real length is checked every 0.8 s.
+
+**Windows' own SQLite and curl.** Reading OpenCode's database needs SQLite, and `winsqlite3.dll` is part of Windows. The model list is fetched by `curl.exe`, also part of Windows, for under a second a day; a TLS library would stay in memory for good. Neither adds to the download.
+
+**Counts instead of a gauge for NVIDIA.** There is no limit to measure against, and a guessed one would look like the real ones beside it. See [NVIDIA](NVIDIA.md).
+
+**The picture tells what can be clicked.** While drawing, the pages note each area and what it does, so a click always matches what is on screen.
 
 **Software-drawn layered window.** Five approaches were built and measured ([results](../experiments/render-bench/RESULTS.md)). This one used the least memory and no GPU. The program sleeps until a displayed value changes; there is no frame loop.
 
@@ -38,4 +49,4 @@ One Rust process with two long-lived threads of its own.
 
 ## Privacy
 
-Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences. Nothing is logged or sent.
+Session files are filtered line by line: only rows with usage records are parsed, and only their numbers, model, IDs and times are kept in memory. The settings file holds the last limits, a hash of the account ID, and preferences. From OpenCode's database only model names, counts, times and status codes are selected. Nothing is logged or sent. The one request the widget makes itself, for NVIDIA's public model list, carries no key and nothing about you.
