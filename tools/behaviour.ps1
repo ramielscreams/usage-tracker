@@ -46,8 +46,8 @@ Check 'click does not take focus or raise' ([B]::GetForegroundWindow() -eq $fg)
 Msg 0x201 1; Msg 0x202; $b = Rect; Check 'click again collapses' (($b.B-$b.T) -eq ($a.B-$a.T))
 
 $old = New-Object B+POINT; [void][B]::GetCursorPos([ref]$old); $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-[void][B]::SetCursorPos($a.L + 60, $a.T + 60); Msg 0x201 1; [void][B]::SetCursorPos($wa.X + 60 + 9, $a.T + 60 + 140); Msg 0x200 1; $d = Rect; Msg 0x202; [void][B]::SetCursorPos($old.X, $old.Y)
-Check 'drag moves and snaps to the edge' ($d.L -eq $wa.X -and $d.T -ne $a.T) "(x=$($d.L) y=$($d.T))"
+[void][B]::SetCursorPos($a.L + 60, $a.T + 60); Msg 0x201 1; [void][B]::SetCursorPos($wa.X + 60 + 9, $a.T + 60 + 140); Msg 0x200 1; $d = Rect; $at = New-Object B+POINT; [void][B]::GetCursorPos([ref]$at); $moved = $at.X -ne $wa.X + 69 -or $at.Y -ne $a.T + 200; Msg 0x202; [void][B]::SetCursorPos($old.X, $old.Y)
+Check 'drag moves and snaps to the edge' ($d.L -eq $wa.X -and $d.T -ne $a.T) "(x=$($d.L) y=$($d.T)$(if ($moved) { ', the mouse was moved by someone else' }))"
 $again = Start-Process $Exe -PassThru; Check 'second copy exits' ($again.WaitForExit(3000)); Check 'first copy keeps running' (-not $p.HasExited)
 
 # A session's figure counts when it is for the window the account is in, and is ignored for any other.

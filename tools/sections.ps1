@@ -24,6 +24,7 @@ $root = Join-Path $env:TEMP "usage-widget-sections-$PID"; $now = [DateTimeOffset
 Add-Type -OutputAssembly "$root\bin\codex.exe" -OutputType ConsoleApplication -TypeDefinition @'
 using System; using System.IO; class Codex { static void Main() { string d=AppDomain.CurrentDomain.BaseDirectory, l; File.AppendAllText(d+"starts","x"); while ((l = Console.ReadLine()) != null) {
  if (l.Contains("rateLimits/read")) Console.WriteLine("{\"id\":2,\"result\":"+File.ReadAllText(d+"limits")+"}"); else if (l.Contains("usage/read")) Console.WriteLine("{\"id\":3,\"result\":{\"dailyUsageBuckets\":[{\"startDate\":\"2026-01-01\",\"tokens\":5}]}}");
+ else if (l.Contains("model/list")) Console.WriteLine("{\"id\":4,\"error\":{\"code\":-32600}}"); else if (l.Contains("config/read")) Console.WriteLine("{\"id\":5,\"error\":{\"code\":-32600}}");
  else if (l.Contains("account/read")) Console.WriteLine("{\"id\":1,\"result\":{\"account\":{\"type\":\"chatgpt\",\"planType\":\""+File.ReadAllText(d+"plan")+"\"}}}"); else if (l.Contains("\"initialize\"")) Console.WriteLine("{\"id\":0,\"result\":{}}"); } } }
 '@
 function Starts { if (Test-Path "$root\bin\starts") { (Get-Item "$root\bin\starts").Length } else { 0 } }
