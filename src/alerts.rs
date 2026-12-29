@@ -13,9 +13,11 @@ pub struct Alert {
     pub text: String,
 }
 
-/// Updates `seen` and returns what to show. `seen` advances even while notifications are off, so
+/// `id` names the allowance in `seen`, `name` whose it is in the text. Updates `seen` and returns
+/// what to show. `seen` advances even while notifications are off, so
 /// turning them on does not replay old thresholds.
 pub fn check(
+    id: &str,
     name: &str,
     p: &Provider,
     seen: &mut BTreeMap<String, Alerted>,
@@ -26,7 +28,7 @@ pub fn check(
         if p.freshness(l, now) != Freshness::Live || l.source == Source::ClaudeCache {
             continue;
         }
-        let key = format!("{name}/{}", l.kind.label());
+        let key = format!("{id}/{}", l.kind.label());
         let level = LEVELS
             .into_iter()
             .find(|t| l.used >= *t as f32)
@@ -106,7 +108,7 @@ mod tests {
     fn each_level_once_per_window() {
         let mut s = BTreeMap::new();
         let mut n = |used, resets, now| {
-            check("Claude", &p(used, resets, now), &mut s, now)
+            check("Claude", "Claude", &p(used, resets, now), &mut s, now)
                 .into_iter()
                 .map(|a| a.title)
                 .collect::<Vec<_>>()
@@ -135,8 +137,8 @@ mod tests {
     #[test]
     fn stale_and_expired_values_are_silent() {
         let mut s = BTreeMap::new();
-        assert!(check("X", &p(95.0, 1 << 40, 0), &mut s, 60 * 60_000).is_empty());
-        assert!(check("X", &p(95.0, 1, 1_000), &mut s, 2_000).is_empty());
+        assert!(check("X", "X", &p(95.0, 1 << 40, 0), &mut s, 60 * 60_000).is_empty());
+        assert!(check("X", "X", &p(95.0, 1, 1_000), &mut s, 2_000).is_empty());
         assert!(s.is_empty());
     }
 
@@ -145,7 +147,7 @@ mod tests {
         let mut s = BTreeMap::new();
         let mut q = p(80.0, 0, 1);
         q.limits[0].resets_at = None;
-        assert_eq!(check("X", &q, &mut s, 1).len(), 1);
-        assert!(check("X", &q, &mut s, 2).is_empty());
+        assert_eq!(check("X", "X", &q, &mut s, 1).len(), 1);
+        assert!(check("X", "X", &q, &mut s, 2).is_empty());
     }
 }

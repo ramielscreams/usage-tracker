@@ -6,10 +6,13 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 use crate::gfx::{Align, Canvas, Font, Pixels, Rgba, rgba};
 use crate::model::*;
-use crate::settings::Size;
+use crate::settings::{Show, Size};
 use crate::time::{countdown, local};
 
 const PAD: f32 = 18.0;
+/// Width of a provider column, and the distance from one to the next.
+const COLUMN: f32 = 160.0;
+const STEP: f32 = 184.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
@@ -92,10 +95,12 @@ impl Theme {
 pub struct Icons {
     pub claude: Option<Pixels>,
     pub openai: Option<Pixels>,
+    pub codex: Option<Pixels>,
 }
 
 pub struct View<'a> {
     pub snap: &'a Snapshot,
+    pub show: Show,
     pub now: i64,
     pub theme: Theme,
     pub icons: &'a Icons,
@@ -131,13 +136,13 @@ const NOTE: Font = Font {
 };
 
 /// Key of a limit in `View::fills`.
-pub fn fill_key(provider: &str, l: &Limit) -> String {
-    format!("{provider}/{}", l.kind.label())
+fn fill_key(source: &str, l: &Limit) -> String {
+    format!("{source}/{}", l.kind.label())
 }
 
 /// Every gauge the snapshot calls for, with its target fill.
 pub fn targets(s: &Snapshot, now: i64) -> BTreeMap<String, f32> {
-    [("Claude", &s.anthropic), ("ChatGPT", &s.openai)]
+    [("Anthropic", &s.anthropic), ("OpenAI", &s.openai)]
         .into_iter()
         .flat_map(|(n, p)| {
             p.limits
@@ -215,48 +220,90 @@ fn status_text(s: &Status) -> &'static str {
     }
 }
 
+/// Why a section has no figure.
+fn unreported(s: &Status) -> &'static str {
+    match s {
+        // An account that was read, and has nothing for this product.
+        Status::Ok => "Not reported",
+        s => status_text(s),
+    }
+}
+
 /// The allowance closest to running out: the one that will stop work first.
-fn tightest(p: &Provider, now: i64) -> Option<&Limit> {
-    p.limits
+fn tightest(limits: &[Limit], now: i64) -> Option<&Limit> {
+    limits
         .iter()
         .filter(|l| !matches!(l.kind, Kind::Scoped(_)) && l.remaining(now).is_some())
         .max_by(|a, b| a.used.total_cmp(&b.used))
-        .or(p.limits.first())
+        .or(limits.first())
 }
 
+/// One section of the widget. ChatGPT and Codex have the same `p`, which is read once for both.
 struct Side<'a> {
     name: &'static str,
+    source: &'static str,
+    /// The program that reports the figures.
     tool: &'static str,
     p: &'a Provider,
-    agent: &'a Agent,
+    /// Those of `p` that apply to this product.
+    limits: &'a [Limit],
+    /// Local activity, where there is a program on this PC that records it.
+    agent: Option<&'a Agent>,
+    /// The other product drawing on the same limits.
+    shared_with: Option<&'static str>,
     icon: Option<&'a Pixels>,
 }
 
 impl<'a> View<'a> {
-    fn sides(&self) -> [Side<'a>; 2] {
+    fn sides(&self) -> Vec<Side<'a>> {
         let (s, i) = (self.snap, self.icons);
-        [
+        let shared = s.openai.shares_with_chatgpt();
+        // Extra limits are for Codex's models. They come last.
+        let general = &s.openai.limits;
+        let general = &general[..general.partition_point(|l| !matches!(l.kind, Kind::Scoped(_)))];
+        let all = [
             Side {
                 name: "Claude",
+                source: "Anthropic",
                 tool: "Claude Code",
                 p: &s.anthropic,
-                agent: &s.claude_code,
+                limits: &s.anthropic.limits,
+                agent: Some(&s.claude_code),
+                shared_with: None,
                 icon: i.claude.as_ref(),
             },
             Side {
                 name: "ChatGPT",
+                source: "OpenAI",
                 tool: "Codex",
                 p: &s.openai,
-                agent: &s.codex,
+                limits: if shared { general } else { &[] },
+                agent: None,
+                shared_with: shared.then_some("Codex"),
                 icon: i.openai.as_ref(),
             },
-        ]
+            Side {
+                name: "Codex",
+                source: "OpenAI",
+                tool: "Codex",
+                p: &s.openai,
+                limits: &s.openai.limits,
+                agent: Some(&s.codex),
+                shared_with: shared.then_some("ChatGPT"),
+                icon: i.codex.as_ref(),
+            },
+        ];
+        let shown = shown(self.show);
+        all.into_iter()
+            .zip(shown)
+            .filter_map(|(side, on)| on.then_some(side))
+            .collect()
     }
 
     fn fill(&self, side: &Side, l: &Limit) -> f32 {
         let target = l.remaining(self.now).unwrap_or(0.0) / 100.0;
         self.fills
-            .get(&fill_key(side.name, l))
+            .get(&fill_key(side.source, l))
             .copied()
             .unwrap_or(target)
     }
@@ -271,7 +318,7 @@ impl<'a> View<'a> {
     }
 
     pub fn draw(&self, c: &Canvas, size: Size, details: bool) {
-        let (w, h) = card_size(self.snap, size, details, self.now);
+        let (w, h) = card_size(self.snap, self.show, size, details, self.now);
         let t = &self.theme;
         c.card(w, h, t.tint, self.wallpaper.filter(|_| t.glass));
         c.card_edge(w, h, t.shadow, t.light, 1.0);
@@ -348,7 +395,7 @@ impl<'a> View<'a> {
         for (i, s) in self.sides().iter().enumerate() {
             let (x, w) = (PAD - 6.0 + i as f32 * 80.0, 76.0);
             let cx = x + w / 2.0;
-            let l = tightest(s.p, self.now);
+            let l = tightest(s.limits, self.now);
             self.ring(c, s, l, cx, 50.0, 29.0, 6.5);
             match l {
                 Some(l) => {
@@ -375,7 +422,7 @@ impl<'a> View<'a> {
                 None => {
                     c.text("—", x, 109.0, w, VALUE, t.second, Align::Center);
                     c.text(
-                        status_text(&s.p.status),
+                        unreported(&s.p.status),
                         x,
                         126.0,
                         w,
@@ -388,26 +435,24 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The two provider columns shared by medium and large. Returns nothing drawn below y = 164.
+    /// The provider columns shared by medium and large. Returns nothing drawn below y = 164.
     fn columns(&self, c: &Canvas, timestamps: bool) {
         let t = &self.theme;
         for (i, s) in self.sides().iter().enumerate() {
-            let w = 160.0;
-            let x = PAD + i as f32 * (380.0 - 2.0 * PAD - w);
-            let main =
-                s.p.limits
-                    .iter()
-                    .find(|l| !matches!(l.kind, Kind::Scoped(_)));
-            let long = s.p.limits.iter().find(|l| {
+            let w = COLUMN;
+            let x = PAD + i as f32 * STEP;
+            let main = s.limits.iter().find(|l| !matches!(l.kind, Kind::Scoped(_)));
+            let long = s.limits.iter().find(|l| {
                 !matches!(l.kind, Kind::Scoped(_)) && Some(&l.kind) != main.map(|m| &m.kind)
             });
 
             c.text(s.name, x, 29.0, 90.0, NAME, t.text, Align::Left);
-            if s.agent.working > 0 {
-                let label = if s.agent.working == 1 {
+            let working = s.agent.map_or(0, |a| a.working);
+            if working > 0 {
+                let label = if working == 1 {
                     "Working".into()
                 } else {
-                    format!("{} working", s.agent.working)
+                    format!("{working} working")
                 };
                 let tw = c.width(&label, NOTE);
                 c.text(&label, x, 29.0, w, NOTE, t.second, Align::Right);
@@ -438,7 +483,7 @@ impl<'a> View<'a> {
                 None => {
                     c.text("—", tx, 71.0, tw, BIG, t.second, Align::Left);
                     c.text(
-                        status_text(&s.p.status),
+                        unreported(&s.p.status),
                         tx,
                         87.0,
                         tw,
@@ -475,15 +520,16 @@ impl<'a> View<'a> {
         let t = &self.theme;
         self.columns(c, true);
         let mut y = 166.0;
-        if let Some(rows) = scoped_rows(self.snap) {
-            for (i, s) in self.sides().iter().enumerate() {
-                let x = PAD + i as f32 * (w - 2.0 * PAD - 160.0);
-                for (j, l) in
-                    s.p.limits
-                        .iter()
-                        .filter(|l| matches!(l.kind, Kind::Scoped(_)))
-                        .take(rows)
-                        .enumerate()
+        let sides = self.sides();
+        if let Some(rows) = scoped_rows(&sides) {
+            for (i, s) in sides.iter().enumerate() {
+                let x = PAD + i as f32 * STEP;
+                for (j, l) in s
+                    .limits
+                    .iter()
+                    .filter(|l| matches!(l.kind, Kind::Scoped(_)))
+                    .take(rows)
+                    .enumerate()
                 {
                     let yy = y + j as f32 * 24.0;
                     c.text(
@@ -499,12 +545,12 @@ impl<'a> View<'a> {
                         &percent(Some(l), self.now),
                         x,
                         yy + 8.0,
-                        160.0,
+                        COLUMN,
                         STRONG,
                         self.ink(s, l),
                         Align::Right,
                     );
-                    self.bar(c, s, l, x, yy + 14.0, 160.0);
+                    self.bar(c, s, l, x, yy + 14.0, COLUMN);
                 }
             }
             y += rows as f32 * 24.0 + 4.0;
@@ -552,32 +598,39 @@ impl<'a> View<'a> {
             None => ("Account tokens".into(), "Unavailable".into()),
         };
         let model = |a: &Agent| a.model.clone().unwrap_or_default();
+        let [claude, chatgpt, codex] = shown(self.show);
         let rows = [
-            (
-                "Claude Code",
-                model(&s.claude_code),
-                weekly(share(true)),
-                cc,
-                cc_day,
-            ),
-            (
-                "Claude",
-                String::new(),
-                weekly(share(false)),
-                "Chats, Cowork and other apps".into(),
-                String::new(),
-            ),
-            ("Codex", model(&s.codex), String::new(), cx, cx_day),
-            (
-                "ChatGPT",
-                String::new(),
-                String::new(),
-                account.0,
-                account.1,
-            ),
+            claude.then(|| {
+                (
+                    "Claude Code",
+                    model(&s.claude_code),
+                    weekly(share(true)),
+                    cc,
+                    cc_day,
+                )
+            }),
+            claude.then(|| {
+                (
+                    "Claude",
+                    String::new(),
+                    weekly(share(false)),
+                    "Chats, Cowork and other apps".into(),
+                    String::new(),
+                )
+            }),
+            chatgpt.then(|| {
+                (
+                    "ChatGPT",
+                    String::new(),
+                    String::new(),
+                    account.0,
+                    account.1,
+                )
+            }),
+            codex.then(|| ("Codex", model(&s.codex), String::new(), cx, cx_day)),
         ];
-        let step = (h - 26.0 - y - 6.0) / 4.0;
-        for (i, (name, model, right, note, note_right)) in rows.iter().enumerate() {
+        let step = (h - 26.0 - y - 6.0) / rows.iter().flatten().count() as f32;
+        for (i, (name, model, right, note, note_right)) in rows.iter().flatten().enumerate() {
             let top = y + 6.0 + i as f32 * step;
             let (b1, b2) = (top + step / 2.0 - 2.5, top + step / 2.0 + 12.5);
             c.text(
@@ -631,10 +684,11 @@ impl<'a> View<'a> {
                 .unwrap_or_else(|| "never".into())
         };
         let (a, b) = (one(&self.snap.anthropic), one(&self.snap.openai));
-        if a == b {
-            format!("Synced {a}")
-        } else {
-            format!("Claude synced {a} · ChatGPT {b}")
+        match shown(self.show) {
+            [true, false, false] => format!("Synced {a}"),
+            [false, ..] => format!("Synced {b}"),
+            _ if a == b => format!("Synced {a}"),
+            _ => format!("Claude synced {a} · OpenAI {b}"),
         }
     }
 
@@ -716,7 +770,7 @@ fn short_date(iso: &str) -> String {
 /// Details for one provider as (label, note, value).
 fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
     let mut v: Vec<(String, String, String)> = vec![];
-    for l in &s.p.limits {
+    for l in s.limits {
         let note = match l.resets_at {
             Some(r) if s.p.freshness(l, now) == Freshness::Live => {
                 format!("Resets {} · {}", clock(r * 1000, now), until(s.p, l, now))
@@ -737,14 +791,15 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
             Status::Failed(why) => why.clone(),
             Status::NotInstalled => format!("{} was not found", s.tool),
             Status::SignedOut => format!("Sign in to {}", s.tool),
+            Status::Ok => "Not reported for this plan".into(),
             other => status_text(other).into(),
         };
         v.push(("Allowance".into(), why, "—".into()));
     }
-    let weekly =
-        s.p.limits
-            .iter()
-            .any(|l| l.kind == Kind::Weekly && s.p.freshness(l, now) == Freshness::Live);
+    let weekly = s
+        .limits
+        .iter()
+        .any(|l| l.kind == Kind::Weekly && s.p.freshness(l, now) == Freshness::Live);
     for (name, pct) in s.p.split.iter().filter(|(_, p)| weekly && *p > 0.0) {
         v.push((
             name.clone(),
@@ -752,7 +807,13 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
             format!("{pct:.0}%"),
         ));
     }
-    let a = s.agent;
+    if let Some(other) = s.shared_with {
+        v.push((
+            "Shared limits".into(),
+            format!("One allowance with {other}"),
+            String::new(),
+        ));
+    }
     let split = |t: &Tokens| {
         format!(
             "In {} · Out {} · Cached {}",
@@ -761,21 +822,21 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
             tokens(t.cache_read)
         )
     };
-    if s.agent.known {
+    if let Some(a) = s.agent.filter(|a| a.known) {
         v.push((
             format!("{} today", s.tool),
             split(&a.today),
             tokens(a.today.total()),
         ));
     }
-    if a.session.total() > 0 {
+    if let Some(a) = s.agent.filter(|a| a.session.total() > 0) {
         v.push((
             "This session".into(),
             split(&a.session),
             tokens(a.session.total()),
         ));
     }
-    if let Some(x) = a.context {
+    if let Some(x) = s.agent.and_then(|a| a.context) {
         let (note, value) = match x.window {
             Some(w) => (
                 format!("{} of {} tokens", tokens(x.tokens), tokens(w)),
@@ -785,14 +846,14 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
         };
         v.push(("Context".into(), note, value));
     }
-    if let Some(cost) = a.cost_usd {
+    if let Some(cost) = s.agent.and_then(|a| a.cost_usd) {
         v.push((
             "Session cost".into(),
             "Estimate by Claude Code".into(),
             format!("${cost:.2}"),
         ));
     }
-    if let Some((d, n)) = &s.p.account_day {
+    if let Some((d, n)) = s.p.account_day.as_ref().filter(|_| s.agent.is_none()) {
         v.push((
             "Account tokens".into(),
             format!("All devices, {}", short_date(d)),
@@ -807,57 +868,92 @@ fn rows(s: &Side, now: i64) -> Vec<(String, String, String)> {
     if let Status::Failed(why) = &s.p.status {
         v.push(("Last attempt".into(), why.clone(), "Failed".into()));
     }
-    let source =
-        s.p.limits
-            .iter()
-            .max_by_key(|l| l.at)
-            .map(|l| l.source.label())
-            .unwrap_or_default();
-    let at =
-        s.p.limits
-            .iter()
-            .map(|l| l.at)
-            .max()
-            .map(|t| clock(t, now))
-            .unwrap_or_else(|| "Never".into());
+    let source = s
+        .limits
+        .iter()
+        .max_by_key(|l| l.at)
+        .map(|l| l.source.label())
+        .unwrap_or_default();
+    let at = s
+        .limits
+        .iter()
+        .map(|l| l.at)
+        .max()
+        .map(|t| clock(t, now))
+        .unwrap_or_else(|| "Never".into());
     v.push(("Updated".into(), source.into(), at));
     v
 }
 
-fn scoped_rows(s: &Snapshot) -> Option<usize> {
-    let n = |p: &Provider| {
-        p.limits
+fn scoped_rows(sides: &[Side]) -> Option<usize> {
+    let n = |s: &Side| {
+        s.limits
             .iter()
             .filter(|l| matches!(l.kind, Kind::Scoped(_)))
             .count()
             .min(2)
     };
-    Some(n(&s.anthropic).max(n(&s.openai))).filter(|n| *n > 0)
+    sides.iter().map(n).max().filter(|n| *n > 0)
+}
+
+/// Claude, ChatGPT, Codex. An empty widget could not be found again, so with everything turned off
+/// all three stay, marked as off.
+fn shown(s: Show) -> [bool; 3] {
+    match [s.claude, s.chatgpt, s.codex] {
+        [false, false, false] => [true; 3],
+        some => some,
+    }
+}
+
+/// Whose allowance the OpenAI figures are, of what is shown.
+pub fn openai_name(s: &Snapshot, show: Show) -> Option<&'static str> {
+    let [_, chatgpt, codex] = shown(show);
+    match (chatgpt && s.openai.shares_with_chatgpt(), codex) {
+        (true, true) => Some("ChatGPT and Codex"),
+        (true, false) => Some("ChatGPT"),
+        (false, true) => Some("Codex"),
+        (false, false) => None,
+    }
 }
 
 /// Card size in DIPs.
-pub fn card_size(s: &Snapshot, size: Size, details: bool, now: i64) -> (f32, f32) {
+pub fn card_size(s: &Snapshot, show: Show, size: Size, details: bool, now: i64) -> (f32, f32) {
+    let [claude, chatgpt, codex] = shown(show).map(|on| on as u8 as f32);
+    let n = claude + chatgpt + codex;
+    let v = View {
+        snap: s,
+        show,
+        now,
+        theme: Theme::new(true, false, false),
+        icons: &Icons::default(),
+        wallpaper: None,
+        fills: &BTreeMap::new(),
+    };
+    let sides = v.sides();
     if details {
-        let v = View {
-            snap: s,
-            now,
-            theme: Theme::new(true, false, false),
-            icons: &Icons::default(),
-            wallpaper: None,
-            fills: &BTreeMap::new(),
-        };
-        let n: usize = v.sides().iter().map(|x| rows(x, now).len()).sum();
-        return (380.0, 12.0 + 2.0 * 26.0 + 14.0 + n as f32 * ROW + 14.0);
+        let lines: usize = sides.iter().map(|x| rows(x, now).len()).sum();
+        let h = 12.0 + n * 26.0 + (n - 1.0) * 14.0 + lines as f32 * ROW + 14.0;
+        return (380.0, h);
     }
+    let w = 2.0 * PAD + COLUMN + (n - 1.0) * STEP;
     match size {
-        Size::Small => (180.0, 180.0),
-        Size::Medium => (380.0, 172.0),
-        Size::Large => (380.0, 380.0),
+        Size::Small => (20.0 + n * 80.0, 180.0),
+        Size::Medium => (w, 172.0),
+        Size::Large => {
+            // Claude has two of the four lines below the columns, which need the width of two.
+            let lines = 2.0 * claude + chatgpt + codex;
+            // Bars for extra limits take their room from four lines, or their share of it from fewer.
+            let bars = scoped_rows(&sides).map_or(0.0, |r| r as f32 * 24.0 + 4.0);
+            (
+                w.max(380.0),
+                198.0 + 45.5 * lines + bars * (1.0 - lines / 4.0),
+            )
+        }
     }
 }
 
-/// One line per provider for the tray and for screen readers.
-pub fn summary(s: &Snapshot, now: i64) -> String {
+/// One line per allowance for the tray, which has room for 127 characters, and for screen readers.
+pub fn summary(s: &Snapshot, show: Show, now: i64) -> String {
     let one = |name: &str, p: &Provider| {
         let limits: Vec<String> = p
             .limits
@@ -886,11 +982,17 @@ pub fn summary(s: &Snapshot, now: i64) -> String {
             )
         }
     };
-    format!(
-        "{}\n{}",
-        one("Claude", &s.anthropic),
-        one("ChatGPT", &s.openai)
-    )
+    let [claude, chatgpt, _] = shown(show);
+    [
+        claude.then(|| one("Claude", &s.anthropic)),
+        openai_name(s, show).map(|n| one(n, &s.openai)),
+        (chatgpt && !s.openai.shares_with_chatgpt())
+            .then(|| format!("ChatGPT: {}", unreported(&s.openai.status))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Unix ms at which some displayed text next changes by itself.
@@ -978,6 +1080,126 @@ mod tests {
             limits: vec![lim(10.0, None, 0), weekly],
             ..Default::default()
         };
-        assert_eq!(tightest(&p, 0).unwrap().kind, Kind::Weekly);
+        assert_eq!(tightest(&p.limits, 0).unwrap().kind, Kind::Weekly);
+    }
+
+    const ALL: Show = Show {
+        claude: true,
+        chatgpt: true,
+        codex: true,
+    };
+
+    #[test]
+    fn a_third_section_widens_the_card_and_nothing_else() {
+        let size = |show, size| card_size(&Snapshot::default(), show, size, false, 0);
+        // What version 1.0.1 drew for two.
+        let two = Show {
+            codex: false,
+            ..ALL
+        };
+        assert_eq!(size(two, Size::Small), (180.0, 180.0));
+        assert_eq!(size(two, Size::Medium), (380.0, 172.0));
+        assert_eq!(size(ALL, Size::Small), (260.0, 180.0));
+        assert_eq!(size(ALL, Size::Medium), (564.0, 172.0));
+        assert_eq!(size(ALL, Size::Large), (564.0, 380.0));
+        let none = Show {
+            claude: false,
+            chatgpt: false,
+            codex: false,
+        };
+        assert_eq!(size(none, Size::Medium), size(ALL, Size::Medium));
+
+        // The lines of the large view stay as far apart as with all sections, extra bars or not.
+        let extra = Limit {
+            kind: Kind::Scoped("Spark".into()),
+            ..lim(4.0, None, 0)
+        };
+        let mut s = Snapshot::default();
+        s.openai.limits = vec![lim(1.0, None, 0), extra.clone(), extra];
+        let gap = |show, lines: f32| {
+            (card_size(&s, show, Size::Large, false, 0).1 - 26.0 - 166.0 - 52.0 - 6.0) / lines
+        };
+        let codex = Show {
+            codex: true,
+            ..none
+        };
+        assert_eq!((gap(ALL, 4.0), gap(codex, 1.0)), (32.5, 32.5));
+    }
+
+    #[test]
+    fn chatgpt_and_codex_share_limits_but_not_activity() {
+        let mut s = Snapshot::default();
+        s.openai.limits = vec![lim(16.0, None, 0)];
+        s.openai.plan = Some("Plus".into());
+        s.openai.status = Status::Ok;
+        s.openai.account_day = Some(("2026-12-28".into(), 5));
+        s.codex.known = true;
+        s.codex.session.input = 7;
+        let (icons, fills) = (Icons::default(), BTreeMap::new());
+        let view = |snap| View {
+            snap,
+            show: ALL,
+            now: 0,
+            theme: Theme::new(true, false, false),
+            icons: &icons,
+            wallpaper: None,
+            fills: &fills,
+        };
+        let v = view(&s);
+        let sides = v.sides();
+        assert_eq!(
+            sides.iter().map(|s| s.name).collect::<Vec<_>>(),
+            ["Claude", "ChatGPT", "Codex"]
+        );
+        let labels = |i: usize| -> Vec<_> { rows(&sides[i], 0).into_iter().map(|r| r.0).collect() };
+        let (chat, codex) = (labels(1), labels(2));
+        assert_eq!(rows(&sides[1], 0)[0], rows(&sides[2], 0)[0], "same figure");
+        assert!(chat.contains(&"Shared limits".into()) && codex.contains(&"Shared limits".into()));
+        assert!(
+            chat.contains(&"Account tokens".into()) && !codex.contains(&"Account tokens".into())
+        );
+        for once in ["Codex today", "This session"] {
+            assert!(
+                !chat.contains(&once.into()) && codex.contains(&once.into()),
+                "{once}"
+            );
+        }
+        let mut spark = s.clone();
+        spark.openai.limits.push(Limit {
+            kind: Kind::Scoped("Spark".into()),
+            ..lim(4.0, None, 0)
+        });
+        let v = view(&spark);
+        assert_eq!(
+            (v.sides()[1].limits.len(), v.sides()[2].limits.len()),
+            (1, 2)
+        );
+        assert_eq!(targets(&s, 0).len(), 1, "one gauge value, drawn twice");
+        assert_eq!(summary(&s, ALL, 0).lines().count(), 2);
+
+        // On a plan that does not share, the figure is Codex's alone.
+        let mut free = s.clone();
+        free.openai.plan = Some("Free".into());
+        let v = view(&free);
+        assert!(v.sides()[1].limits.is_empty() && v.sides()[2].limits.len() == 1);
+        assert_eq!(rows(&v.sides()[1], 0)[0].1, "Not reported for this plan");
+        assert_eq!(openai_name(&free, ALL), Some("Codex"));
+        assert!(summary(&free, ALL, 0).ends_with("ChatGPT: Not reported"));
+    }
+
+    #[test]
+    fn the_longest_summary_fits_the_tray() {
+        let mut s = Snapshot::default();
+        let now = 3 * 86_400_000;
+        let weekly = Limit {
+            kind: Kind::Weekly,
+            ..lim(0.0, None, 1)
+        };
+        s.anthropic.limits = vec![lim(0.0, None, 1), weekly];
+        s.openai.limits = s.anthropic.limits.clone();
+        s.openai.plan = Some("Plus".into());
+        let text = summary(&s, ALL, now);
+        assert!(text.contains("ChatGPT and Codex left as of"), "{text}");
+        assert!(text.encode_utf16().count() <= 127, "{}", text.len());
     }
 }

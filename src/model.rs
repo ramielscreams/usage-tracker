@@ -227,6 +227,14 @@ impl Provider {
         }
     }
 
+    /// Plus, Pro and Business have one allowance for ChatGPT and Codex. On other plans, or while the
+    /// plan is unknown, the limits are only known to be those of Codex.
+    /// https://help.openai.com/en/articles/20001625
+    pub fn shares_with_chatgpt(&self) -> bool {
+        let shares = |p: &str| ["Plus", "Pro", "Business"].iter().any(|w| p.starts_with(w));
+        self.plan.as_deref().is_some_and(shares)
+    }
+
     pub fn next_reset(&self, now_ms: i64) -> Option<i64> {
         self.limits
             .iter()
@@ -425,6 +433,33 @@ mod tests {
         p.merge(vec![weekly], true);
         assert_eq!(p.limits.len(), 1);
         assert_eq!(p.limits[0].kind, Kind::Weekly);
+    }
+
+    #[test]
+    fn only_some_plans_share_their_allowance_with_chatgpt() {
+        let shares = |plan: Option<&str>| {
+            Provider {
+                plan: plan.map(Into::into),
+                ..Default::default()
+            }
+            .shares_with_chatgpt()
+        };
+        for p in ["Plus", "Pro", "Pro 500", "Business", "Business Premium"] {
+            assert!(shares(Some(p)), "{p}");
+        }
+        for p in [
+            "Free",
+            "Go",
+            "Edu",
+            "Edu Plus",
+            "Edu Pro",
+            "Sci Plus",
+            "Enterprise",
+            "Unknown",
+        ] {
+            assert!(!shares(Some(p)), "{p}");
+        }
+        assert!(!shares(None));
     }
 
     #[test]

@@ -514,6 +514,26 @@ impl Pixels {
         }
     }
 
+    /// Without the empty margin that all sides have in common, so that icons come out equally large.
+    pub fn trimmed(self) -> Pixels {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let margin = (0..w * h)
+            .filter(|i| self.bgra[i * 4 + 3] >= 16)
+            .map(|i| (i % w).min(i / w).min(w - 1 - i % w).min(h - 1 - i / w))
+            .min()
+            .unwrap_or(0);
+        let rows = self.bgra.chunks_exact(w * 4).skip(margin);
+        Pixels {
+            width: (w - 2 * margin) as u32,
+            height: (h - 2 * margin) as u32,
+            bgra: rows
+                .take(h - 2 * margin)
+                .flat_map(|r| &r[margin * 4..(w - margin) * 4])
+                .copied()
+                .collect(),
+        }
+    }
+
     /// A single-colour glyph, which may be drawn in the text colour. Full-colour icons may not.
     pub fn is_glyph(&self) -> bool {
         let clear = self
@@ -684,5 +704,30 @@ impl Drop for Surface {
     fn drop(&mut self) {
         self.release();
         let _ = unsafe { DeleteDC(self.dc) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_margin_common_to_all_sides_is_trimmed() {
+        let image = |n: usize, solid: &[(usize, usize)]| {
+            let mut bgra = vec![0; n * n * 4];
+            solid
+                .iter()
+                .for_each(|(x, y)| bgra[(y * n + x) * 4 + 3] = 255);
+            Pixels {
+                width: n as u32,
+                height: n as u32,
+                bgra,
+            }
+        };
+        let p = image(7, &[(1, 3), (4, 2)]).trimmed();
+        assert_eq!((p.width, p.height, p.bgra.len()), (5, 5, 100));
+        assert_eq!(p.bgra[(2 * 5) * 4 + 3], 255, "(1, 3) is now (0, 2)");
+        assert_eq!(image(7, &[]).trimmed().width, 7, "nothing to go by");
+        assert_eq!(image(7, &[(0, 3)]).trimmed().width, 7);
     }
 }

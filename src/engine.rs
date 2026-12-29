@@ -39,7 +39,7 @@ pub enum Msg {
     StatusLine(Box<claude::StatusLine>),
     Enabled {
         claude: bool,
-        codex: bool,
+        openai: bool,
     },
     Done(Which, Box<Result<Provider, Status>>),
     Quit,
@@ -138,7 +138,7 @@ impl Handle {
 pub fn start(
     initial: Snapshot,
     claude_on: bool,
-    codex_on: bool,
+    openai_on: bool,
     notify: impl Fn() + Send + 'static,
 ) -> Handle {
     let (tx, rx) = channel();
@@ -165,7 +165,7 @@ pub fn start(
                     ..Default::default()
                 },
                 codex_poll: Poll {
-                    enabled: codex_on,
+                    enabled: openai_on,
                     ..Default::default()
                 },
                 watchers: [None, None, None],
@@ -393,10 +393,10 @@ impl Engine {
                 self.paused = p;
                 false
             }
-            Msg::Enabled { claude, codex } => {
+            Msg::Enabled { claude, openai } => {
                 for (p, cur, on) in [
                     (&mut self.claude_poll, &mut self.snap.anthropic, claude),
-                    (&mut self.codex_poll, &mut self.snap.openai, codex),
+                    (&mut self.codex_poll, &mut self.snap.openai, openai),
                 ] {
                     if on != p.enabled {
                         (p.next, p.fails) = (now, 0);

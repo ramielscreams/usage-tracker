@@ -142,13 +142,18 @@ pub fn run() -> Result<()> {
         };
         let snap = Snapshot {
             anthropic: restore(settings.claude, &settings.last_anthropic),
-            openai: restore(settings.codex, &settings.last_openai),
+            openai: restore(settings.show().openai(), &settings.last_openai),
             ..Default::default()
         };
         let target = hwnd.0 as usize;
-        let engine = engine::start(snap.clone(), settings.claude, settings.codex, move || {
-            let _ = PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
-        });
+        let engine = engine::start(
+            snap.clone(),
+            settings.claude,
+            settings.show().openai(),
+            move || {
+                let _ = PostMessageW(Some(HWND(target as _)), WM_UPDATE, WPARAM(0), LPARAM(0));
+            },
+        );
         let fills = ui::targets(&snap, now_ms());
         let mut app = App {
             hwnd,
@@ -400,7 +405,13 @@ impl App {
     }
 
     fn card(&self) -> (f32, f32) {
-        ui::card_size(&self.snap, self.settings.size, self.details, now_ms())
+        ui::card_size(
+            &self.snap,
+            self.settings.show(),
+            self.settings.size,
+            self.details,
+            now_ms(),
+        )
     }
 
     /// Window size in pixels, including the shadow margin.
@@ -441,6 +452,7 @@ impl App {
         });
         let view = View {
             snap: &self.snap,
+            show: self.settings.show(),
             now,
             theme,
             icons: &self.icons,
@@ -562,7 +574,11 @@ impl App {
             );
             let (mut dx, mut dy) = (96, 96);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-            self.dpi = dx;
+            // Lets development builds draw at the scale of another display.
+            let other = std::env::var("USAGE_WIDGET_DPI")
+                .ok()
+                .filter(|_| cfg!(debug_assertions));
+            self.dpi = other.and_then(|d| d.parse().ok()).unwrap_or(dx);
             let work = work_area(monitor);
             let (w, h) = self.pixel_size();
             let gap = ((EDGE - MARGIN) * self.scale()).round() as i32;
@@ -741,7 +757,7 @@ impl App {
     }
 
     fn update_tray(&self, op: NOTIFY_ICON_MESSAGE) {
-        let text = ui::summary(&self.snap, now_ms());
+        let text = ui::summary(&self.snap, self.settings.show(), now_ms());
         let mut d = self.tray();
         d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         d.uCallbackMessage = WM_TRAY;
@@ -768,16 +784,16 @@ impl App {
         let before = self.settings.alerted.clone();
         let mut all = alerts::check(
             "Claude",
+            "Claude",
             &self.snap.anthropic,
             &mut self.settings.alerted,
             now,
         );
-        all.extend(alerts::check(
-            "ChatGPT",
-            &self.snap.openai,
-            &mut self.settings.alerted,
-            now,
-        ));
+        // One allowance, so one notification, whichever of the two used it up.
+        if let Some(name) = ui::openai_name(&self.snap, self.settings.show()) {
+            let (p, seen) = (&self.snap.openai, &mut self.settings.alerted);
+            all.extend(alerts::check("ChatGPT", name, p, seen, now));
+        }
         if self.settings.notifications {
             for a in all {
                 let mut d = self.tray();
@@ -811,7 +827,7 @@ impl App {
         let mut s = format!("Usage Widget {}\n", env!("CARGO_PKG_VERSION"));
         for (name, p) in [
             ("Claude", &self.snap.anthropic),
-            ("ChatGPT", &self.snap.openai),
+            ("ChatGPT and Codex", &self.snap.openai),
         ] {
             let _ = write!(
                 s,
@@ -928,8 +944,9 @@ mod cmd {
     pub const NOTIFY: u32 = 33;
     pub const STARTUP: u32 = 34;
     pub const CLAUDE: u32 = 40;
-    pub const CODEX: u32 = 41;
-    pub const STATUSLINE: u32 = 42;
+    pub const CHATGPT: u32 = 41;
+    pub const CODEX: u32 = 42;
+    pub const STATUSLINE: u32 = 43;
     pub const DIAG: u32 = 50;
     pub const QUIT: u32 = 51;
 }
@@ -981,13 +998,10 @@ fn show_menu(hwnd: HWND, at: POINT) {
         {
             item(look, cmd::LOOK + i as u32, t, s.appearance == v);
         }
-        item(integ, cmd::CLAUDE, w!("Read Claude usage"), s.claude);
-        item(
-            integ,
-            cmd::CODEX,
-            w!("Read ChatGPT and Codex usage"),
-            s.codex,
-        );
+        let show = s.show();
+        item(integ, cmd::CLAUDE, w!("Show Claude"), show.claude);
+        item(integ, cmd::CHATGPT, w!("Show ChatGPT"), show.chatgpt);
+        item(integ, cmd::CODEX, w!("Show Codex"), show.codex);
         line(integ);
         item(
             integ,
@@ -1117,16 +1131,23 @@ impl App {
                 self.apply_styles();
             }
             cmd::NOTIFY => self.settings.notifications ^= true,
-            cmd::CLAUDE | cmd::CODEX => {
-                if id == cmd::CLAUDE {
-                    self.settings.claude ^= true
-                } else {
-                    self.settings.codex ^= true
+            cmd::CLAUDE | cmd::CHATGPT | cmd::CODEX => {
+                let mut show = self.settings.show();
+                match id {
+                    cmd::CLAUDE => show.claude ^= true,
+                    cmd::CHATGPT => show.chatgpt ^= true,
+                    _ => show.codex ^= true,
                 }
+                self.settings.claude = show.claude;
+                self.settings.chatgpt = Some(show.chatgpt);
+                self.settings.codex = show.codex;
                 self.engine.send(Msg::Enabled {
-                    claude: self.settings.claude,
-                    codex: self.settings.codex,
+                    claude: show.claude,
+                    openai: show.openai(),
                 });
+                self.update_tray(NIM_MODIFY);
+                self.place();
+                self.draw();
             }
             _ if (cmd::SIZE..cmd::SIZE + 3).contains(&id) => {
                 self.settings.size =
@@ -1254,6 +1275,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CAPTURECHANGED => drop(with(|a| a.drag.take_if(|_| lp.0 != hwnd.0 as isize))),
             WM_RBUTTONUP => show_menu(hwnd, cursor()),
+            // Lets the test scripts choose menu entries.
+            WM_COMMAND if cfg!(debug_assertions) => command(hwnd, wp.0 as u32),
             WM_TRAY => match lp.0 as u32 & 0xFFFF {
                 WM_CONTEXTMENU => show_menu(hwnd, cursor()),
                 NIN_SELECT | NIN_KEYSELECT => drop(with(|a| a.set_hidden(!a.hidden))),

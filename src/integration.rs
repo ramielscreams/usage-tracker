@@ -181,6 +181,10 @@ pub fn forward_stdin() {
     {
         return;
     }
+    // PowerShell puts a byte order mark in front of what it passes on.
+    if buf.starts_with(b"\xEF\xBB\xBF") {
+        buf.drain(..3);
+    }
     unsafe {
         let Ok(hwnd) = FindWindowW(crate::window::CLASS, None) else {
             return;

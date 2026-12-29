@@ -23,6 +23,21 @@ pub enum Appearance {
     Dark,
 }
 
+/// The sections the user wants to see.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Show {
+    pub claude: bool,
+    pub chatgpt: bool,
+    pub codex: bool,
+}
+
+impl Show {
+    /// ChatGPT and Codex share one source, which is read while either is shown.
+    pub fn openai(self) -> bool {
+        self.chatgpt || self.codex
+    }
+}
+
 /// Highest notification already shown for one allowance window.
 #[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub struct Alerted {
@@ -40,6 +55,8 @@ pub struct Settings {
     pub click_through: bool,
     pub notifications: bool,
     pub claude: bool,
+    /// Missing in settings from before 1.3, where `codex` stood for both.
+    pub chatgpt: Option<bool>,
     pub codex: bool,
     /// Top-left corner in physical screen pixels.
     pub position: Option<(i32, i32)>,
@@ -58,6 +75,7 @@ impl Default for Settings {
             click_through: false,
             notifications: false,
             claude: true,
+            chatgpt: None,
             codex: true,
             position: None,
             alerted: BTreeMap::new(),
@@ -82,6 +100,13 @@ fn file() -> PathBuf {
 }
 
 impl Settings {
+    pub fn show(&self) -> Show {
+        Show {
+            claude: self.claude,
+            chatgpt: self.chatgpt.unwrap_or(self.codex),
+            codex: self.codex,
+        }
+    }
     /// A missing or damaged file means defaults; the widget must always start.
     pub fn load() -> Self {
         std::fs::read(file())
@@ -105,4 +130,28 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_of_older_versions_are_kept() {
+        let read = |s: &str| serde_json::from_str::<Settings>(s).unwrap();
+        // Version 1.2 wrote fields that no longer exist.
+        let old = read(
+            r#"{"size":"Large","appearance":"Dark","position":[2657,750],"codex":false,"nvidia":true,
+                "favourites":["a/b"],"last_nvidia":{"status":"NoKey","caps":[{"label":"Daily","max":1,"at":1}]}}"#,
+        );
+        assert_eq!((old.size, old.appearance), (Size::Large, Appearance::Dark));
+        assert_eq!(old.position, Some((2657, 750)));
+        assert!(!serde_json::to_string(&old).unwrap().contains("nvidia"));
+        assert!(
+            old.show().claude && !old.show().openai(),
+            "codex stood for both"
+        );
+        let new = read(r#"{"chatgpt":true,"codex":false}"#).show();
+        assert!(new.chatgpt && !new.codex && new.openai());
+    }
 }

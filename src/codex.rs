@@ -194,9 +194,13 @@ fn credits(c: &Value, has: &str) -> Option<String> {
 
 fn plan_name(id: &str) -> String {
     match id {
-        "prolite" => "Pro Lite".into(),
-        "promax" => "Pro Max".into(),
-        "edu" => "Edu".into(),
+        // The names OpenAI's own programs show: Business is `team`, and `business` is Enterprise.
+        "prolite" => "Pro 100".into(),
+        "pro" => "Pro 200".into(),
+        "promax" => "Pro 500".into(),
+        "team" | "self_serve_business_usage_based" => "Business".into(),
+        "self_serve_business_prolite" => "Business Premium".into(),
+        "business" | "enterprise_cbp_usage_based" => "Enterprise".into(),
         _ => id
             .split('_')
             .filter(|w| !w.is_empty())
@@ -629,8 +633,21 @@ mod tests {
     fn names() {
         assert_eq!(model_name("gpt-5.6-luna"), "GPT-5.6 Luna");
         assert_eq!(
-            plan_name("self_serve_business_prolite"),
-            "Self Serve Business Prolite"
+            [
+                "plus",
+                "team",
+                "self_serve_business_prolite",
+                "business",
+                "edu_pro"
+            ]
+            .map(plan_name),
+            [
+                "Plus",
+                "Business",
+                "Business Premium",
+                "Enterprise",
+                "Edu Pro"
+            ]
         );
         assert_eq!(
             ["", "_a__b_", "\u{e9}"].map(plan_name),

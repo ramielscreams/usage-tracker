@@ -1,6 +1,8 @@
 //! Product icons taken at run time from the apps installed on this PC. None are shipped.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
@@ -19,13 +21,15 @@ use crate::gfx::Pixels;
 use crate::ui::Icons;
 
 const SIZE_PX: i32 = 96;
+const CODEX_APP: &str = "OpenAI.Codex_2p2nqsd0c76g0";
 
 pub fn load() -> Icons {
     let claude_exe = || shell_icon(&crate::claude::find_exe()?.display().to_string());
     Icons {
         claude: app_icon("Claude_pzs8sxrjxfjjc", "Claude").or_else(claude_exe),
         openai: app_icon("OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0", "ChatGPT")
-            .or_else(|| app_icon("OpenAI.Codex_2p2nqsd0c76g0", "App")),
+            .or_else(|| app_icon(CODEX_APP, "App")),
+        codex: codex_logo(),
     }
 }
 
@@ -37,6 +41,46 @@ fn app_icon(family: &str, app: &str) -> Option<Pixels> {
         .map(|(px, _)| px)
         .filter(|px| px.width == px.height)
         .or_else(|| shell_icon(&format!(r"shell:AppsFolder\{family}!{app}")))
+}
+
+/// The Codex app carries ChatGPT's icon on the outside, and the Codex logo among its packed files.
+/// A copy is kept, so that the archive is searched once and an update of the app cannot take it away.
+fn codex_logo() -> Option<Pixels> {
+    let copy = crate::settings::data_dir().join("codex.png");
+    if !copy.is_file() {
+        let archive = package_dir(CODEX_APP)?.join(r"app\resources\webview.asar");
+        let png = packed_file(&mut File::open(archive).ok()?, "codex-app-ga-logo")?;
+        let _ = std::fs::create_dir_all(crate::settings::data_dir());
+        crate::settings::write_atomic(&copy, &png).ok()?;
+    }
+    let (px, _) = thumbnail(&HSTRING::from(copy.as_os_str()), SIZE_PX as u32).ok()?;
+    Some(px)
+        .filter(|px| px.width == px.height)
+        .map(Pixels::trimmed)
+}
+
+/// A PNG from an Electron archive: four numbers, a JSON index of `"name":{"size":1,"offset":"2"}`,
+/// then the files. Only the one entry is read, as the whole index holds many thousands.
+fn packed_file(f: &mut (impl Read + Seek), stem: &str) -> Option<Vec<u8>> {
+    let mut head = [0u8; 16];
+    f.read_exact(&mut head).ok()?;
+    let number = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap()) as u64;
+    let (start, len) = (8 + number(4), number(12));
+    let mut index = vec![];
+    f.take(len.min(32 << 20)).read_to_end(&mut index).ok()?;
+    let index = String::from_utf8(index).ok()?;
+    let entry = &index[index.find(&format!("\"{stem}."))?..];
+    let entry = &entry[entry.find('{')?..];
+    let entry = serde_json::Deserializer::from_str(entry)
+        .into_iter::<serde_json::Value>()
+        .next()?
+        .ok()?;
+    let size = entry["size"].as_u64().filter(|s| *s <= 1 << 20)?;
+    let offset: u64 = entry["offset"].as_str()?.parse().ok()?;
+    f.seek(SeekFrom::Start(start.checked_add(offset)?)).ok()?;
+    let mut file = vec![0; size as usize];
+    f.read_exact(&mut file).ok()?;
+    file.starts_with(b"\x89PNG").then_some(file)
 }
 
 fn logo_file(family: &str) -> Option<PathBuf> {
@@ -145,5 +189,34 @@ unsafe fn pixels(bmp: HBITMAP) -> Option<Pixels> {
             height: n as u32,
             bgra,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_logo_is_found_in_the_archive() {
+        let pack = |index: &str, files: &[u8]| {
+            let n = index.len() as u32;
+            let mut a: Vec<u8> = [4, n + 8, n + 4, n]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            a.extend(index.as_bytes());
+            a.extend(files);
+            std::io::Cursor::new(a)
+        };
+        let index = r#"{"files":{"a.png":{"size":2,"offset":"0"},"logo.12ab.png":{"size":6,"offset":"2","integrity":{"blocks":["x"]}}}}"#;
+        let mut a = pack(index, b"xx\x89PNG12");
+        assert_eq!(packed_file(&mut a, "logo").unwrap(), b"\x89PNG12");
+        assert!(packed_file(&mut pack(index, b"xx\x89PNG12"), "gone").is_none());
+        assert!(packed_file(&mut pack(index, b"xxNOTPNG"), "logo").is_none());
+        assert!(
+            packed_file(&mut pack(index, b"xx"), "logo").is_none(),
+            "cut off"
+        );
+        assert!(packed_file(&mut std::io::Cursor::new(vec![0xFF; 40]), "logo").is_none());
     }
 }
