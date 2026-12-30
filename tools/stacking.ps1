@@ -52,7 +52,7 @@ public static class Stack {
   DestroyWindow(pm); Expect("Explorer quits, no shell: still shown",A,"WIDGET");
   pm=Make(E,POPUP,TOOL,true); Expect("Explorer comes back on top of everything","WIDGET",E,A); Put(pm,1); Expect("and settles",A,"WIDGET",E);
   Put(pm,0); Pump(300); DestroyWindow(pm); pm=Make(E,POPUP,TOOL,true); Expect("a desktop only created, never moved","WIDGET",E,A); mesa=Make(S,POPUP,TOOL,true); Expect("a second one on top of it","WIDGET",S,E,A); DestroyWindow(mesa); Put(pm,1); Expect("both gone back",A,"WIDGET",E);
-  IntPtr bar=Make("TestTopmost",0x94000000,0x88,false); Put(pm,0); Expect("next to an always-on-top window: does not become one","TestTopmost","WIDGET",E,A); DestroyWindow(bar); Put(pm,1); Expect("and back",A,"WIDGET",E);
+  IntPtr bar=Make("TestTopmost",0x94000000,0x88,false); Put(pm,0); Expect("next to an always-on-top window: does not become one","TestTopmost","WIDGET",E,A); Put(pm,1); Expect("the desktop goes back under it","TestTopmost",A,"WIDGET",E); Put(pm,0); Expect("and comes up again","TestTopmost","WIDGET",E,A); DestroyWindow(bar); Put(pm,1); Expect("and back",A,"WIDGET",E);
   for(int i=0;i<30;i++){ Put(pm,i%2==0?0:1); Pump(15); } Expect("after a burst of moves",A,"WIDGET",E);
   ShowWindowAsync(Widget(),0); Expect("hidden by another program: comes back",A,"WIDGET",E);
   Stop(); DestroyWindow(pm); Start(); Expect("starts without any desktop: shown as an ordinary window","WIDGET",A); Stop();

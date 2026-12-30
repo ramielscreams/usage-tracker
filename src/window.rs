@@ -123,8 +123,14 @@ pub fn run() -> Result<()> {
         }
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
         let settings = Settings::load();
+        // Later, Windows allows this only to a program that may take the foreground.
+        let on_top = if settings.topmost {
+            WS_EX_TOPMOST
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | on_top,
             CLASS,
             TITLE,
             WS_POPUP,
@@ -732,10 +738,17 @@ impl App {
             if on_top {
                 put(HWND_NOTOPMOST);
             }
+            let elsewhere =
+                |slot| GetWindow(self.hwnd, GW_HWNDPREV).map_or(HWND_TOP, anchor) != slot;
             if let Some(slot) = desktop_slot(self.hwnd)
-                && GetWindow(self.hwnd, GW_HWNDPREV).map_or(HWND_TOP, anchor) != slot
+                && elsewhere(slot)
             {
                 put(slot);
+                // While an always-on-top window exists, Windows can ignore a move to the top.
+                if slot == HWND_TOP && elsewhere(slot) {
+                    put(HWND_TOPMOST);
+                    put(HWND_NOTOPMOST);
+                }
             }
         }
     }

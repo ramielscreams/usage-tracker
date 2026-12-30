@@ -66,10 +66,19 @@ foreach ($m in 0x7E, 0x1A, 0x31A) { Msg $m }; Msg 0x218 0x12; Check 'survives di
 if ($ShowDesktop) {
   # Twice: the first time a program usually has the focus, the second time the desktop does.
   $sh = New-Object -ComObject Shell.Application; $q = New-Object B+POINT; $r = Rect; $q.X = ($r.L+$r.R)/2; $q.Y = ($r.T+$r.B)/2
+  # The sibling widget stays in front of this one, so look where it is not.
+  $s = New-Object B+RECT; $o = [B]::FindWindowW('SystemMonitorWindow', [NullString]::Value)
+  if ($o -ne 0 -and [B]::GetWindowRect($o, [ref]$s)) { foreach ($x in ($r.L+30), $q.X, ($r.R-30)) { foreach ($y in ($r.T+30), $q.Y, ($r.B-30)) {
+    if ($x -lt $s.L -or $x -ge $s.R -or $y -lt $s.T -or $y -ge $s.B) { $q.X = $x; $q.Y = $y } } } }
+  # Programs are above the desktop, unless it is being shown.
+  function Desktop-Up { $n = [B]::GetWindow($h, 0); while ($n -ne 0) { $c = [B]::Class($n); if ($c -in $desktops) { return $true }
+      if ([B]::IsWindowVisible($n) -and -not [B]::IsIconic($n) -and $c -match '^(Chrome_WidgetWin_1|CabinetWClass|CASCADIA_HOSTING_WINDOW_CLASS)$') { return $false }; $n = [B]::GetWindow($n, 2) }; $false }
   # A toggle does the opposite when the desktop is already showing: some window must be open and not minimised.
   $open = @(Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and -not [B]::IsIconic($_.MainWindowHandle) -and [B]::IsWindowVisible($_.MainWindowHandle) }); "      open windows before: $(($open.ProcessName | Select-Object -Unique) -join ', ')"
   foreach ($n in 1, 2) {
-    $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; $c = [B]::WindowFromPoint($q); Check "visible during Show Desktop ($n)" ($c -eq $h) "(top: $([B]::Class($c)))"
+    $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; if (-not (Desktop-Up)) { $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900 }
+    if (-not (Desktop-Up)) { "skip  Show Desktop ($n): Windows did not show the desktop"; continue }
+    $c = [B]::WindowFromPoint($q); Check "visible during Show Desktop ($n)" ($c -eq $h) "(top: $([B]::Class($c)))"
     $sh.ToggleDesktop(); Start-Sleep -Milliseconds 900; Check "back directly above the desktop ($n)" (On-Desktop) "(below: $(@(Near 2)[0]))"
   }
 }
