@@ -1,6 +1,6 @@
 # Render benchmark
 
-22 December 2026, Windows 11 build 26300. Codex wrote the first version but could not build it, because Rust's bundled `dlltool` needs an assembler that is not shipped. Claude fixed the toolchain (see [BUILD.md](../../docs/BUILD.md)), rewrote the prototypes and measured them with `measure.ps1`.
+22 December 2026, Windows 11 build 26300. Measured with `measure.ps1`. Building needs the toolchain set-up in [BUILD.md](../../docs/BUILD.md), because Rust's bundled `dlltool` calls an assembler that is not shipped.
 
 Each prototype draws the same card: rounded background, text and rings.
 

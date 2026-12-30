@@ -1,24 +1,16 @@
 # Project report
 
-23 December 2026, version 1.0.0. Version 1.0.1 fixes the widget being hidden under WacOS: see [the WacOS report](WACOS.md). Version 1.3.0 gives Codex its own section: see the end.
+How each version was reviewed and tested, and what is still open. The first sections describe version 1.0.0 of 23 December 2026. Later versions: [1.0.1](WACOS.md), [1.3.0](#version-130-three-sections), [1.4.0](#version-140-model-and-reasoning), [1.4.1](#version-141-window-order).
 
-## What was built
+## Code reviews
 
-A native Windows 11 widget in Rust: one 1.67 MB executable in three sizes, light and dark, showing live Claude and ChatGPT allowances with the products that share them. Also included: a per-user installer, tests, measurement scripts and documentation.
+| Review | Outcome |
+|---|---|
+| First code review, 14 findings | Most accepted. Rejected with evidence: file replacement on Windows, reasoning tokens |
+| Search for silent failures, 13 findings | Accepted; led to stricter marking of old values |
+| Second code review, 7 findings | 3 accepted, 4 rejected: see the next table |
 
-## Who did what
-
-| Contributor | Work | Outcome |
-|---|---|---|
-| Claude (main) | Research, design, all shipped code, testing, packaging, documents | |
-| Codex | Five drawing prototypes | Written but never built; Claude fixed the toolchain, rewrote and measured them |
-| Codex | First code review, 14 findings | Most accepted. Rejected with evidence: file replacement on Windows, reasoning tokens |
-| Claude review agent | Search for silent failures, 13 findings | Accepted; led to stricter marking of old values |
-| Codex | Second code review, 7 findings | 3 accepted, 4 rejected (below) |
-
-**Second Codex review**
-
-| Finding | Decision |
+| Finding of the second review | Decision |
 |---|---|
 | Removing the status line feed discards edits made meanwhile | Fixed, with a test |
 | A simultaneous edit of Claude Code's settings could be overwritten | Fixed, with a test: the file is compared just before writing. A gap of milliseconds remains |
@@ -27,8 +19,6 @@ A native Windows 11 widget in Rust: one 1.67 MB executable in three sizes, light
 | An answer without limits could be read as offline | Rejected: refused before that step |
 | Old figures stay if the new account has no ID | Rejected: a full read replaces every figure |
 | Two stacking passes per window change | Kept: the first avoids flicker |
-
-Main tools: Rust, clippy, PowerShell and Node.js test scripts, Codex CLI, Claude review agents, and Windows performance counters.
 
 ## Problems found by testing
 
@@ -67,12 +57,12 @@ Main tools: Rust, clippy, PowerShell and Node.js test scripts, Codex CLI, Claude
 
 ## Version 1.3.0: three sections
 
-**Why the rollback was not visible.** The commit that removed the NVIDIA parts was in the repository, but nobody had installed it. Windows starts the installed copy in `%LOCALAPPDATA%\Programs\UsageWidget`, and that was still version 1.2.0. Starting another copy did not help: a second start only shows the widget that is already running.
+**Why the rollback was not visible.** The commit that removed the NVIDIA parts had not been installed. Windows starts the copy in `%LOCALAPPDATA%\Programs\UsageWidget`, which was still version 1.2.0, and starting another copy only shows the widget that is already running.
 
-- Codex has a section of its own. It shares one reading with ChatGPT; see [the accounting](CAPABILITIES.md#two-allowances-four-products).
+- Codex has its own section and shares one reading with ChatGPT: see [the accounting](CAPABILITIES.md#two-allowances-four-products).
 - The released file contains no text of the NVIDIA, OpenCode, database or network parts, and the running widget has no network connection.
-- **Status line input from PowerShell was dropped** if PowerShell put a byte order mark in front of it. Found because a check passed from one shell and failed from another; version 1.0.1 had the same fault.
-- The reviews found that the large view overprinted itself with sections hidden, that model limits belonging to Codex appeared under ChatGPT, and that a plan was named wrongly. All fixed.
+- **Status line input from PowerShell was dropped** if PowerShell put a byte order mark in front of it. Version 1.0.1 had the same fault.
+- Fixed after review: the large view overprinted itself with sections hidden, model limits of Codex appeared under ChatGPT, and one plan had the wrong name.
 
 ## Version 1.4.0: model and reasoning
 
@@ -85,10 +75,31 @@ What each product allows is in [the capability matrix](CAPABILITIES.md#model-and
 | Desktop behaviour, stacking, sections | 23, 25 and 19 checks | Pass |
 | Appearance | Light and dark, details, lists, 100, 150 and 200% scaling, low screen | Inspected |
 
-**Reviews.** A Claude agent reported eight defects and Codex four. Eleven were fixed, among them: a check of the model could ignore the waiting time after failed reads; the list stayed where the card had been; an effort could land on a model chosen elsewhere meanwhile; writing did not take Claude Code's lock. Not changed: "Saved" appears once the file was read back, before Claude Code itself has confirmed the value about a second later. If something overrides it, the text changes then.
+**Fixed after review** (11 of 12 findings), among them:
 
-**Found by testing.** The widget did not exit while a list was open, and one missing constant would have swallowed most window messages; the compiler warned about it. On the real desktop the sibling widget, System Monitor, covered the controls; the open card now steps aside for it. After a start, the saved figures waited for the list of models; they are shown first again.
+- A check of the model could ignore the waiting time after failed reads.
+- The list stayed where the card had been.
+- An effort could be saved for a model chosen elsewhere in the meantime.
+- Writing did not take Claude Code's lock.
 
-**Checks that failed at times.** With somebody working on the PC, the desktop checks failed in some runs: "visible during Show Desktop" and the check next to an always-on-top window in 1.3.0 as well as in 1.4.0, the drag only in runs of 1.4.0. The drag was then repeated in turns, three times with each version, without a failure. The script now says when somebody else moved the mouse. The last full run of every suite passed.
+**Kept:** "Saved" appears once the file has been read back. Claude Code confirms the value about a second later, and the text changes if something overrides it.
 
-**Not tested:** a real choice arriving in a new session, as that would use the allowance; several monitors; a policy of an organisation; an expired sign-in, apart from no sign-in at all; high contrast on screen; a screen reader.
+**Fixed after testing:**
+
+- The widget did not exit while a list was open.
+- A missing constant would have swallowed most window messages.
+- System Monitor covered the controls. The open card now steps aside for it.
+- After a start, the saved figures waited for the list of models.
+
+**Not tested:** a saved choice arriving in a new session, which would use the allowance; several monitors; an organisation's policy; an expired sign-in; high contrast; a screen reader.
+
+## Version 1.4.1: window order
+
+Some desktop checks failed only in some runs. Two of the causes were faults of the widget, both present since version 1.0.1:
+
+| Finding | Cause | Decision |
+|---|---|---|
+| The widget could stay behind the desktop when the desktop came to the front | Windows can ignore a move to the top while an always-on-top window exists | Fixed: the widget then goes through "always on top" and back. Reproduced in 9 of 9 tries before, 0 of 9 after |
+| *Always on top* could have no effect after a start | Windows allows it later only to a program that may take the foreground, not to one started in the background | Fixed: the window is created that way |
+| Show Desktop check | Windows sometimes ignores the command itself, also without the widget | The check is then reported as skipped |
+| Drag check | The mouse was moved by somebody else | The script reports it |
